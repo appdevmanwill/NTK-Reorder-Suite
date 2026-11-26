@@ -1,0 +1,48 @@
+appId: com.ntk.reordersuite
+productName: NTK Reorder Suite
+copyright: Copyright © 2026 NTK Group
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
+directories:
+  output: WORKING/electron-build
+  buildResources: build
+files:
+  - dist/**/*
+  - electron/**/*
+  - public/pwa-512x512.png
+  - package.json
+  - "!node_modules/**/*"
+  - "!**/*.map"
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: NTK Reorder Suite
+  artifactName: NTK-Reorder-Suite-Setup-${version}.exe
+portable:
+  artifactName: NTK-Reorder-Suite-Portable-${version}.exe
+linux:
+  icon: build/icon.png
+  category: AudioVideo
+  maintainer: NTK Group <support@ntk.local>
+  synopsis: Offline-first voice recorder and 8-channel audio studio
+  target:
+    - target: dir
+      arch:
+        - x64
+    - target: tar.gz
+      arch:
+        - x64
+  artifactName: NTK-Reorder-Suite-${version}-linux-x64.${ext}
