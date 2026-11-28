@@ -73,11 +73,29 @@ export function createStudioPreset(presetId: StudioPresetId, existing?: Partial<
     noiseGateEnabled: preset.noiseGate,
     noiseGateThreshold: preset.gateDb,
     compressorEnabled: preset.compressor,
+    autoNormalizerEnabled: existing?.autoNormalizerEnabled ?? true,
+    normalizerTargetDb: existing?.normalizerTargetDb ?? -18,
+    bypassProcessing: existing?.bypassProcessing ?? false,
     bakeLiveEq: existing?.bakeLiveEq ?? false,
     headphoneMonitor: existing?.headphoneMonitor ?? false,
     monitorVolume: existing?.monitorVolume ?? 0.9,
     autoGainControl: existing?.autoGainControl ?? false,
   };
+}
+
+export function estimateRecordingHoursRemaining(
+  freeBytes: number,
+  format: 'mp3' | 'wav' | 'webm',
+  bitrateKbps = 128,
+  sampleRate = 48000
+): number {
+  if (!Number.isFinite(freeBytes) || freeBytes <= 0) return 0;
+  let bytesPerSec = (Math.max(32, bitrateKbps) * 1000) / 8;
+  if (format === 'wav') {
+    bytesPerSec = sampleRate * 2; // 16-bit mono PCM (~96 KB/sec)
+  }
+  const usableBytes = Math.max(0, freeBytes - 150 * 1024 * 1024); // keep 150 MB OS safety buffer
+  return Math.max(0, Math.round((usableBytes / bytesPerSec / 3600) * 10) / 10);
 }
 
 export function formatDuration(totalSec: number): string {

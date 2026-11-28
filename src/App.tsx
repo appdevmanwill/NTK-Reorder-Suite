@@ -1,27 +1,34 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FolderOpen,
-  Laptop,
+  Maximize2,
   Mic,
-  Moon,
+  Minimize2,
+  Pin,
+  PinOff,
   RotateCcw,
   Settings,
-  ShieldCheck,
-  Sparkles,
   Square,
-  Sun,
   Users,
 } from 'lucide-react';
 import type {
   ActiveView,
+  CustomStudioPreset,
+  DeleteBehavior,
   PublicAppConfig,
-  RecordingFormat,
   RecordingItem,
   ThemeMode,
   UserPreferences,
 } from './types';
 import { triggerFileDownload } from './audio/audioTools';
-import { isCapacitorNative, syncNativeTheme } from './utils/nativeBridge';
+import {
+  deleteActualDiskFile,
+  getDesktopBridge,
+  getNtkNativeFilesPlugin,
+  isCapacitorNative,
+  isNativeApp,
+  syncNativeTheme,
+} from './utils/nativeBridge';
 import {
   loadLocalConfig,
   mergeServerIntoLocalConfig,
@@ -57,6 +64,7 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanne
 import { RecorderPanel } from './components/RecorderPanel';
 import { LibraryPanel } from './components/LibraryPanel';
 import { RecordingDetail } from './components/RecordingDetail';
+import { DeleteChoiceModal } from './components/DeleteChoiceModal';
 
 const ManageConsole = React.lazy(() =>
   import('./components/ManageConsole').then((m) => ({ default: m.ManageConsole }))
@@ -74,9 +82,6 @@ export default function App() {
     const saved = localStorage.getItem('ntk_theme');
     return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system';
   });
-  const [advancedMode, setAdvancedMode] = useState<boolean>(() => {
-    return localStorage.getItem('ntk_advanced_mode') === '1';
-  });
   const [userPrefs, setUserPrefs] = useState<UserPreferences>(() => loadUserPreferences());
 
   const updateUserPrefs = useCallback((patch: Partial<UserPreferences>) => {
@@ -89,17 +94,21 @@ export default function App() {
 
   const [recordings, setRecordings] = useState<RecordingItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [jumpToTimeRequest, setJumpToTimeRequest] = useState<{ timeSec: number; nonce: number } | null>(null);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [crashDraft, setCrashDraft] = useState<CrashDraft | null>(null);
   const [voiceOverTarget, setVoiceOverTarget] = useState<RecordingItem | null>(null);
+  const [pendingDeleteItem, setPendingDeleteItem] = useState<RecordingItem | null>(null);
   const [undoDeleteItem, setUndoDeleteItem] = useState<RecordingItem | null>(null);
   const [isExportingZip, setIsExportingZip] = useState(false);
   const [recordingStatus, setRecordingStatus] = useState<'idle' | 'recording' | 'paused'>('idle');
   const [mobileRecordTrigger, setMobileRecordTrigger] = useState(0);
+  const [desktopShortcutAction, setDesktopShortcutAction] = useState<{
+    action: 'toggle-record' | 'toggle-pause' | 'mark-flag';
+    nonce: number;
+  } | null>(null);
   const [savedMobileItem, setSavedMobileItem] = useState<RecordingItem | null>(null);
   const [autoSaveInfo, setAutoSaveInfo] = useState<AutoSaveLocationDisplay | null>(null);
-
-  // Optional Profiles state (persisted, strictly hidden unless Manager Console enables Optional Profiles)
   const [newProfileName, setNewProfileName] = useState('');
 
   const handleConfigChange = useCallback((next: PublicAppConfig) => {
@@ -107,7 +116,7 @@ export default function App() {
     setConfig(next);
   }, []);
 
-  // Adaptive System / Light / Dark theming synchronized with OS preference and browser theme-color
+  // Adaptive System / Light / Dark theming synchronized cleanly (controlled from Settings)
   useEffect(() => {
     const media = window.matchMedia?.('(prefers-color-scheme: dark)');
     const applyResolvedTheme = () => {
@@ -131,12 +140,10 @@ export default function App() {
     return undefined;
   }, [themeMode]);
 
-  // Sync document title with App Name
   useEffect(() => {
     document.title = config.policies.appName || 'NTK Reorder Suite';
   }, [config.policies.appName]);
 
-  // Listen to #manage hash changes
   useEffect(() => {
     const onHash = () => {
       if (window.location.hash === '#manage') setActiveView('manage');
@@ -145,11 +152,34 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  // Load IndexedDB recordings immediately offline, protect storage, and best-effort sync optional server config
+  // Sync recording state to Desktop tray/guard + Android Foreground Service for lock-screen 6h+ capture
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    desktop?.setRecordingState?.(recordingStatus);
+
+    if (isCapacitorNative()) {
+      const nativeFiles = getNtkNativeFilesPlugin();
+      if (recordingStatus === 'recording') {
+        void nativeFiles?.startForegroundRecording?.({ title: 'Live capture saving safely' });
+      } else if (recordingStatus === 'idle') {
+        void nativeFiles?.stopForegroundRecording?.();
+      }
+    }
+  }, [recordingStatus]);
+
+  // Listen to Electron global hotkeys (Ctrl+Shift+R/P/M)
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.onGlobalShortcut) return;
+    return desktop.onGlobalShortcut((action) => {
+      setDesktopShortcutAction((prev) => ({ action, nonce: (prev?.nonce || 0) + 1 }));
+    });
+  }, []);
+
+  // Load IndexedDB recordings immediately offline
   useEffect(() => {
     let active = true;
     const initialLocal = loadLocalConfig();
-
     navigator.storage?.persist?.().catch(() => {});
 
     const loadLocalRecordings = async (retentionDays: number) => {
@@ -161,9 +191,7 @@ export default function App() {
       if (firstActive) setSelectedId(firstActive.id);
 
       const draft = await findRecoverableDraft().catch(() => null);
-      if (active && draft) {
-        setCrashDraft(draft);
-      }
+      if (active && draft) setCrashDraft(draft);
     };
 
     void loadLocalRecordings(initialLocal.policies.retentionDays);
@@ -183,9 +211,7 @@ export default function App() {
           saveLocalConfig(merged);
           setConfig(merged);
         })
-        .catch(() => {
-          // Pure static/offline host — continue silently with local config
-        });
+        .catch(() => {});
     }
 
     return () => {
@@ -193,10 +219,23 @@ export default function App() {
     };
   }, []);
 
-  const handleToggleAdvanced = (next: boolean) => {
-    setAdvancedMode(next);
-    localStorage.setItem('ntk_advanced_mode', next ? '1' : '0');
-  };
+  const handleCompactModeChange = useCallback(
+    (compact: boolean) => {
+      updateUserPrefs({ compactMode: compact });
+      const desktop = getDesktopBridge();
+      void desktop?.setCompactMode?.({ compact, alwaysOnTop: userPrefs.alwaysOnTop });
+    },
+    [updateUserPrefs, userPrefs.alwaysOnTop]
+  );
+
+  const handleAlwaysOnTopChange = useCallback(
+    (alwaysOnTop: boolean) => {
+      updateUserPrefs({ alwaysOnTop });
+      const desktop = getDesktopBridge();
+      void desktop?.setAlwaysOnTop?.(alwaysOnTop);
+    },
+    [updateUserPrefs]
+  );
 
   const handleRecordingSaved = async (item: RecordingItem) => {
     await saveRecording(item);
@@ -216,33 +255,60 @@ export default function App() {
     setRecordings((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
   };
 
-  const handleSoftDelete = async (id: string) => {
-    const target = recordings.find((r) => r.id === id);
-    if (!target) return;
-    const trashed: RecordingItem = { ...target, deletedAt: Date.now() };
+  const executeSoftDelete = async (target: RecordingItem, deleteDiskToo: boolean) => {
+    const trashed: RecordingItem = {
+      ...target,
+      deletedAt: Date.now(),
+      pendingDiskDelete: deleteDiskToo,
+    };
     await saveRecording(trashed);
-    setRecordings((prev) => prev.map((r) => (r.id === id ? trashed : r)));
-    setUndoDeleteItem(target);
-    if (selectedId === id) {
-      const nextActive = recordings.find((r) => r.id !== id && !r.deletedAt);
+    setRecordings((prev) => prev.map((r) => (r.id === target.id ? trashed : r)));
+    setUndoDeleteItem(trashed);
+    if (selectedId === target.id) {
+      const nextActive = recordings.find((r) => r.id !== target.id && !r.deletedAt);
       setSelectedId(nextActive ? nextActive.id : null);
       setMobileSheetOpen(false);
     }
     setTimeout(() => {
-      setUndoDeleteItem((curr) => (curr?.id === id ? null : curr));
+      setUndoDeleteItem((curr) => (curr?.id === target.id ? null : curr));
     }, 10_000);
+  };
+
+  const handleRequestDelete = (id: string) => {
+    const target = recordings.find((r) => r.id === id);
+    if (!target) return;
+    if (target.localFilePath && userPrefs.deleteBehavior === 'ask') {
+      setPendingDeleteItem(target);
+      return;
+    }
+    const alsoDeleteDisk = Boolean(target.localFilePath && userPrefs.deleteBehavior === 'app-and-disk');
+    void executeSoftDelete(target, alsoDeleteDisk);
+  };
+
+  const handleConfirmDeleteModal = (mode: Exclude<DeleteBehavior, 'ask'>, rememberChoice: boolean) => {
+    if (!pendingDeleteItem) return;
+    const target = pendingDeleteItem;
+    setPendingDeleteItem(null);
+    if (rememberChoice) {
+      updateUserPrefs({ deleteBehavior: mode });
+    }
+    void executeSoftDelete(target, mode === 'app-and-disk');
   };
 
   const handleRestoreRecording = async (id: string) => {
     const target = recordings.find((r) => r.id === id);
     if (!target) return;
-    const restored: RecordingItem = { ...target, deletedAt: null };
+    const restored: RecordingItem = { ...target, deletedAt: null, pendingDiskDelete: false };
     await saveRecording(restored);
     setRecordings((prev) => prev.map((r) => (r.id === id ? restored : r)));
     setUndoDeleteItem((curr) => (curr?.id === id ? null : curr));
   };
 
   const handlePermanentDelete = async (id: string) => {
+    const target = recordings.find((r) => r.id === id);
+    if (target?.localFilePath && target.pendingDiskDelete) {
+      await deleteActualDiskFile(target.localFilePath, false).catch(() => {});
+    }
     await permanentlyDeleteRecording(id);
     setRecordings((prev) => prev.filter((r) => r.id !== id));
   };
@@ -250,6 +316,9 @@ export default function App() {
   const handleEmptyTrash = async () => {
     const trashed = recordings.filter((r) => Boolean(r.deletedAt));
     for (const item of trashed) {
+      if (item.localFilePath && item.pendingDiskDelete) {
+        await deleteActualDiskFile(item.localFilePath, false).catch(() => {});
+      }
       await permanentlyDeleteRecording(item.id);
     }
     setRecordings((prev) => prev.filter((r) => !r.deletedAt));
@@ -266,9 +335,7 @@ export default function App() {
     const summary = await importAudioFiles(files);
     const updated = await getAllRecordings();
     setRecordings(updated);
-    if (summary.imported.length > 0) {
-      setSelectedId(summary.imported[0].id);
-    }
+    if (summary.imported.length > 0) setSelectedId(summary.imported[0].id);
     return summary;
   };
 
@@ -348,25 +415,24 @@ export default function App() {
     if (!isCapacitorNative()) return;
     let removeListener: (() => Promise<void>) | undefined;
     let active = true;
-    void import('@capacitor/app').then(({ App: CapApp }) => {
-      if (!active) return;
-      void CapApp.addListener('backButton', () => {
-        const current = backStateRef.current;
-        if (current.mobileSheetOpen) {
-          setMobileSheetOpen(false);
-        } else if (current.activeView !== 'recorder') {
-          navigateTo('recorder');
-        } else if (current.recordingStatus === 'idle') {
-          void CapApp.minimizeApp();
-        }
-      }).then((handle) => {
-        if (active) {
-          removeListener = () => handle.remove();
-        } else {
-          void handle.remove();
-        }
-      });
-    }).catch(() => {});
+    void import('@capacitor/app')
+      .then(({ App: CapApp }) => {
+        if (!active) return;
+        void CapApp.addListener('backButton', () => {
+          const current = backStateRef.current;
+          if (current.mobileSheetOpen) {
+            setMobileSheetOpen(false);
+          } else if (current.activeView !== 'recorder') {
+            navigateTo('recorder');
+          } else if (current.recordingStatus === 'idle') {
+            void CapApp.minimizeApp();
+          }
+        }).then((handle) => {
+          if (active) removeListener = () => handle.remove();
+          else void handle.remove();
+        });
+      })
+      .catch(() => {});
 
     return () => {
       active = false;
@@ -374,11 +440,33 @@ export default function App() {
     };
   }, [navigateTo]);
 
-  const handleSelectRecording = (id: string) => {
+  const handleSelectRecording = (id: string, jumpToSec?: number) => {
     setSelectedId(id);
+    if (typeof jumpToSec === 'number') {
+      setJumpToTimeRequest((prev) => ({ timeSec: jumpToSec, nonce: (prev?.nonce || 0) + 1 }));
+    }
     if (window.innerWidth < 1024) {
       setMobileSheetOpen(true);
     }
+  };
+
+  const handleSaveCustomPreset = (name: string) => {
+    const newPreset: CustomStudioPreset = {
+      id: `preset_${Date.now()}`,
+      name,
+      eqSettings: userPrefs.eqSettings,
+      stemLevels: userPrefs.liveStemLevels,
+      createdAt: Date.now(),
+    };
+    updateUserPrefs({ customPresets: [...userPrefs.customPresets, newPreset] });
+  };
+
+  const handleLoadCustomPreset = (preset: CustomStudioPreset) => {
+    updateUserPrefs({ eqSettings: preset.eqSettings, liveStemLevels: preset.stemLevels });
+  };
+
+  const handleDeleteCustomPreset = (id: string) => {
+    updateUserPrefs({ customPresets: userPrefs.customPresets.filter((p) => p.id !== id) });
   };
 
   const handleAddProfile = (e: React.FormEvent) => {
@@ -392,244 +480,252 @@ export default function App() {
     setNewProfileName('');
   };
 
+  const showSideLibrary = userPrefs.panels.library && !userPrefs.compactMode;
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 min-h-14 md:min-h-16 pt-safe bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto h-14 md:h-16 px-4 sm:px-6 flex items-center justify-between gap-8">
-          <a
-            href="#recorder"
-            onClick={(e) => {
-              e.preventDefault();
-              navigateTo('recorder');
-            }}
-            className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 truncate max-w-[200px] sm:max-w-none"
-          >
-            {config.policies.appName}
-          </a>
-
-          <nav
-            aria-label="Primary navigation"
-            className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
-          >
-            {(
-              [
-                { id: 'recorder', label: 'Recorder' },
-                { id: 'library', label: 'Library' },
-                { id: 'manage', label: 'Manage' },
-                { id: 'deploy', label: 'Deploy' },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => navigateTo(item.id)}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
-                  activeView === item.id
-                    ? 'text-slate-900 dark:text-white border-blue-600'
-                    : 'border-transparent hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton appName={config.policies.appName} compact />
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-7 pb-24 md:pb-10">
-        {/* Compact Workspace Utility Strip (Mode Pill + Optional Profiles + 3-Way Adaptive Theme) */}
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => navigateTo('manage')}
-              title="Open Manage Console to switch Offline vs Optional Online AI Mode"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[30px] rounded-full text-xs font-medium border transition-colors cursor-pointer ${
-                config.features.aiModeEnabled
-                  ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
-                  : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-              }`}
+    <div className="min-h-screen bg-slate-100/80 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+      {/* Clean Header Bar (No front-screen mode/storage/theme clutter) */}
+      {!userPrefs.compactMode && (
+        <header className="sticky top-0 z-30 min-h-14 pt-safe bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
+          <div className="max-w-7xl mx-auto h-14 px-4 sm:px-6 flex items-center justify-between gap-4">
+            <a
+              href="#recorder"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateTo('recorder');
+              }}
+              className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 truncate max-w-[210px] sm:max-w-none flex items-center gap-2"
             >
-              {config.features.aiModeEnabled ? (
-                <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              ) : (
-                <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              )}
-              <span>
-                {config.features.aiModeEnabled
-                  ? 'Online AI Mode (Optional)'
-                  : 'Offline Rule-Based Mode'}
-              </span>
-            </button>
+              <span className="w-2.5 h-2.5 rounded-full bg-blue-600 dark:bg-sky-400 shrink-0" />
+              {config.policies.appName}
+            </a>
 
-            {config.features.optionalProfiles ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5" aria-hidden="true" />
-                  Profile:
-                </span>
-                {userPrefs.profiles.map((prof) => (
-                  <button
-                    key={prof}
-                    type="button"
-                    onClick={() => updateUserPrefs({ activeProfile: prof })}
-                    className={`px-3 py-1.5 min-h-[34px] text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                      userPrefs.activeProfile === prof
-                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                        : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    {prof}
-                  </button>
-                ))}
-                <form onSubmit={handleAddProfile} className="inline-flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={newProfileName}
-                    onChange={(e) => setNewProfileName(e.target.value)}
-                    placeholder="Add profile"
-                    aria-label="New optional profile name"
-                    className="w-28 min-h-[34px] px-2.5 py-1 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
-                  />
-                </form>
-              </div>
-            ) : (
-              <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 truncate">
-                Local-first storage · Zero login required
-              </span>
-            )}
-          </div>
-
-          {/* 3-Way Adaptive Theme Selector (System Default / Light / Dark) */}
-          <div
-            role="group"
-            aria-label="Appearance theme"
-            className="inline-flex items-center p-0.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shrink-0"
-          >
-            {(
-              [
-                { id: 'system', label: 'System', icon: Laptop },
-                { id: 'light', label: 'Light', icon: Sun },
-                { id: 'dark', label: 'Dark', icon: Moon },
-              ] as const
-            ).map((opt) => {
-              const Icon = opt.icon;
-              const active = themeMode === opt.id;
-              return (
+            <nav
+              aria-label="Primary navigation"
+              className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
+            >
+              {(
+                [
+                  { id: 'recorder', label: 'Studio' },
+                  { id: 'library', label: 'Recordings' },
+                  { id: 'manage', label: 'Settings' },
+                ] as const
+              ).map((item) => (
                 <button
-                  key={opt.id}
+                  key={item.id}
                   type="button"
-                  aria-pressed={active}
-                  onClick={() => setThemeMode(opt.id)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[32px] rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  onClick={() => navigateTo(item.id)}
+                  className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
+                    activeView === item.id || (item.id === 'manage' && activeView === 'deploy')
+                      ? 'text-slate-900 dark:text-white border-blue-600 dark:border-sky-400'
+                      : 'border-transparent hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">{opt.label}</span>
+                  {item.label}
                 </button>
-              );
-            })}
-          </div>
-        </div>
+              ))}
+            </nav>
 
-        {/* Active Background Recording Indicator when viewing Library / Manage / Deploy */}
-        {recordingStatus !== 'idle' && activeView !== 'recorder' && (
+            <div className="flex items-center gap-2 shrink-0">
+              {isNativeApp() && (
+                <button
+                  type="button"
+                  onClick={() => handleAlwaysOnTopChange(!userPrefs.alwaysOnTop)}
+                  title="Keep window Always on Top"
+                  className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer ${
+                    userPrefs.alwaysOnTop
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {userPrefs.alwaysOnTop ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
+                  <span className="hidden lg:inline">Pin</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  navigateTo('recorder');
+                  handleCompactModeChange(true);
+                }}
+                title="Switch to Compact Mini-Monitor"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Compact</span>
+              </button>
+              <PWAInstallButton appName={config.policies.appName} compact />
+            </div>
+          </div>
+        </header>
+      )}
+
+      {/* Main Workspace */}
+      <main
+        className={
+          userPrefs.compactMode
+            ? 'flex-1 w-full p-2.5 sm:p-3 flex flex-col justify-center'
+            : 'flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-24 md:pb-10'
+        }
+      >
+        {/* Optional Multi-User Profiles (only when enabled inside Settings) */}
+        {!userPrefs.compactMode && config.features.optionalProfiles && (
+          <div className="mb-4 flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5" />
+              Profile:
+            </span>
+            {userPrefs.profiles.map((prof) => (
+              <button
+                key={prof}
+                type="button"
+                onClick={() => updateUserPrefs({ activeProfile: prof })}
+                className={`px-3 py-1 text-xs font-medium rounded-lg cursor-pointer ${
+                  userPrefs.activeProfile === prof
+                    ? 'bg-slate-900 dark:bg-sky-500 text-white dark:text-slate-950'
+                    : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                {prof}
+              </button>
+            ))}
+            <form onSubmit={handleAddProfile} className="inline-flex">
+              <input
+                type="text"
+                value={newProfileName}
+                onChange={(e) => setNewProfileName(e.target.value)}
+                placeholder="Add profile"
+                className="w-28 px-2.5 py-1 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+              />
+            </form>
+          </div>
+        )}
+
+        {/* Active Background Recording Banner when browsing Recordings or Settings */}
+        {!userPrefs.compactMode && recordingStatus !== 'idle' && activeView !== 'recorder' && (
           <div
             role="status"
-            className="mb-4 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-4 py-2.5 flex items-center justify-between gap-3"
+            className="mb-4 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 px-4 py-2 flex items-center justify-between gap-3"
           >
             <div className="flex items-center gap-2 text-xs font-semibold text-red-700 dark:text-red-200">
-              <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse shrink-0" aria-hidden="true" />
+              <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse shrink-0" />
               <span>
-                {recordingStatus === 'paused'
-                  ? 'Recording paused in background'
-                  : 'Recording active in background'}
+                {recordingStatus === 'paused' ? 'Recording paused safely' : 'Recording live to disk'}
               </span>
             </div>
             <button
               type="button"
               onClick={() => navigateTo('recorder')}
-              className="px-3 py-1.5 min-h-[34px] rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 shrink-0 cursor-pointer"
+              className="px-3 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold cursor-pointer"
             >
-              Return to Recording
+              Return to Studio
             </button>
           </div>
         )}
 
-        {/* VIEW: Recorder (kept mounted so switching tabs never drops an active recording) */}
+        {/* VIEW: Studio Recorder (kept mounted so tab switching never drops live recording) */}
         <div
           className={
             activeView === 'recorder'
-              ? 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'
+              ? userPrefs.compactMode
+                ? 'max-w-md mx-auto w-full'
+                : 'grid grid-cols-1 lg:grid-cols-12 gap-5 items-start'
               : 'hidden'
           }
         >
-            <div className="lg:col-span-7 space-y-6">
-              <RecorderPanel
-                config={config}
-                advancedMode={advancedMode}
-                onToggleAdvanced={handleToggleAdvanced}
-                eqSettings={userPrefs.eqSettings}
-                onEqChange={(eqSettings) => updateUserPrefs({ eqSettings })}
-                recordingFormat={userPrefs.recordingFormat}
-                onRecordingFormatChange={(recordingFormat: RecordingFormat) =>
-                  updateUserPrefs({ recordingFormat })
-                }
-                defaultFolder={userPrefs.defaultFolder}
-                onDefaultFolderChange={(defaultFolder) => updateUserPrefs({ defaultFolder })}
-                workerTag={userPrefs.workerTag}
-                onWorkerTagChange={(workerTag) => updateUserPrefs({ workerTag })}
-                selectedDeviceId={userPrefs.selectedDeviceId}
-                onSelectedDeviceIdChange={(selectedDeviceId) =>
-                  updateUserPrefs({ selectedDeviceId })
-                }
-                liveDictationEnabled={userPrefs.liveDictationEnabled}
-                onLiveDictationEnabledChange={(liveDictationEnabled) =>
-                  updateUserPrefs({ liveDictationEnabled })
-                }
-                activeProfile={userPrefs.activeProfile}
-                voiceOverTarget={voiceOverTarget}
-                onCancelVoiceOver={() => setVoiceOverTarget(null)}
-                crashDraft={crashDraft}
-                onRecoverDraft={() => void handleRecoverDraft()}
-                onDiscardDraft={() => void handleDiscardDraft()}
-                onRecordingSaved={(rec) => void handleRecordingSaved(rec)}
-                onRecordingStateChange={setRecordingStatus}
-                externalTriggerCount={mobileRecordTrigger}
-                autoSaveInfo={autoSaveInfo}
-                onOpenAutoSaveFolder={handleOpenAutoSaveFolder}
-                onChangeAutoSaveFolder={() => void handleChangeAutoSaveFolder()}
-              />
+          <div className={showSideLibrary ? 'lg:col-span-7 space-y-5' : 'lg:col-span-12 space-y-5'}>
+            <RecorderPanel
+              config={config}
+              eqSettings={userPrefs.eqSettings}
+              onEqChange={(eqSettings) => updateUserPrefs({ eqSettings })}
+              eqStyle={userPrefs.eqStyle}
+              onEqStyleChange={(eqStyle) => updateUserPrefs({ eqStyle })}
+              visualizerStyle={userPrefs.visualizerStyle}
+              onVisualizerStyleChange={(visualizerStyle) => updateUserPrefs({ visualizerStyle })}
+              liveStemLevels={userPrefs.liveStemLevels}
+              onLiveStemLevelsChange={(liveStemLevels) => updateUserPrefs({ liveStemLevels })}
+              recordingFormat={userPrefs.recordingFormat}
+              onRecordingFormatChange={(recordingFormat) => updateUserPrefs({ recordingFormat })}
+              recordingBitrateKbps={userPrefs.recordingBitrateKbps}
+              onRecordingBitrateChange={(recordingBitrateKbps) =>
+                updateUserPrefs({ recordingBitrateKbps })
+              }
+              defaultFolder={userPrefs.defaultFolder}
+              onDefaultFolderChange={(defaultFolder) => updateUserPrefs({ defaultFolder })}
+              workerTag={userPrefs.workerTag}
+              onWorkerTagChange={(workerTag) => updateUserPrefs({ workerTag })}
+              selectedDeviceId={userPrefs.selectedDeviceId}
+              onSelectedDeviceIdChange={(selectedDeviceId) => updateUserPrefs({ selectedDeviceId })}
+              liveDictationEnabled={userPrefs.liveDictationEnabled}
+              onLiveDictationEnabledChange={(liveDictationEnabled) =>
+                updateUserPrefs({ liveDictationEnabled })
+              }
+              nonStopRecording={config.policies.nonStopRecording}
+              onNonStopRecordingChange={(nonStopRecording) =>
+                handleConfigChange({
+                  ...config,
+                  policies: {
+                    ...config.policies,
+                    nonStopRecording,
+                    maxDurationMinutes: nonStopRecording ? 0 : config.policies.maxDurationMinutes || 360,
+                  },
+                })
+              }
+              voxAutoPauseEnabled={userPrefs.voxAutoPauseEnabled}
+              onVoxAutoPauseChange={(voxAutoPauseEnabled) =>
+                updateUserPrefs({ voxAutoPauseEnabled })
+              }
+              voxThresholdDb={userPrefs.voxThresholdDb}
+              voxSilenceDelaySec={userPrefs.voxSilenceDelaySec}
+              onVoxConfigChange={(patch) => updateUserPrefs(patch)}
+              panels={userPrefs.panels}
+              onPanelsChange={(patch) =>
+                updateUserPrefs({ panels: { ...userPrefs.panels, ...patch } })
+              }
+              compactMode={userPrefs.compactMode}
+              onCompactModeChange={handleCompactModeChange}
+              alwaysOnTop={userPrefs.alwaysOnTop}
+              onAlwaysOnTopChange={handleAlwaysOnTopChange}
+              customPresets={userPrefs.customPresets}
+              onSaveCustomPreset={handleSaveCustomPreset}
+              onLoadCustomPreset={handleLoadCustomPreset}
+              onDeleteCustomPreset={handleDeleteCustomPreset}
+              activeProfile={userPrefs.activeProfile}
+              voiceOverTarget={voiceOverTarget}
+              onCancelVoiceOver={() => setVoiceOverTarget(null)}
+              crashDraft={crashDraft}
+              onRecoverDraft={() => void handleRecoverDraft()}
+              onDiscardDraft={() => void handleDiscardDraft()}
+              onRecordingSaved={(rec) => void handleRecordingSaved(rec)}
+              onRecordingStateChange={setRecordingStatus}
+              externalTriggerCount={mobileRecordTrigger}
+              desktopShortcutAction={desktopShortcutAction}
+              autoSaveInfo={autoSaveInfo}
+              onOpenAutoSaveFolder={handleOpenAutoSaveFolder}
+              onChangeAutoSaveFolder={() => void handleChangeAutoSaveFolder()}
+            />
 
-              {selectedRecording && (
-                <div className="hidden lg:block">
-                  <RecordingDetail
-                    recording={selectedRecording}
-                    config={config}
-                    advancedMode={advancedMode}
-                    eqSettings={userPrefs.eqSettings}
-                    playbackRate={userPrefs.playbackRate}
-                    onPlaybackRateChange={(playbackRate) => updateUserPrefs({ playbackRate })}
-                    onUpdate={(u) => void handleUpdateRecording(u)}
-                    onDelete={(id) => void handleSoftDelete(id)}
-                    onStartVoiceOver={(rec) => setVoiceOverTarget(rec)}
-                    onOpenAutoSaveFolder={
-                      autoSaveInfo?.canOpenFolder ? handleOpenAutoSaveFolder : undefined
-                    }
-                  />
-                </div>
-              )}
-            </div>
+            {!userPrefs.compactMode && selectedRecording && (
+              <div className="hidden lg:block">
+                <RecordingDetail
+                  recording={selectedRecording}
+                  config={config}
+                  eqSettings={userPrefs.eqSettings}
+                  playbackRate={userPrefs.playbackRate}
+                  onPlaybackRateChange={(playbackRate) => updateUserPrefs({ playbackRate })}
+                  jumpToTimeRequest={jumpToTimeRequest}
+                  onUpdate={(u) => void handleUpdateRecording(u)}
+                  onDelete={handleRequestDelete}
+                  onStartVoiceOver={(rec) => setVoiceOverTarget(rec)}
+                  onOpenAutoSaveFolder={
+                    autoSaveInfo?.canOpenFolder ? handleOpenAutoSaveFolder : undefined
+                  }
+                />
+              </div>
+            )}
+          </div>
 
+          {showSideLibrary && (
             <div className="lg:col-span-5 lg:sticky lg:top-20">
               <LibraryPanel
                 recordings={recordings}
@@ -645,15 +741,17 @@ export default function App() {
                 onImportAudio={handleImportAudio}
                 onRestoreZip={handleRestoreZip}
                 isExportingZip={isExportingZip}
-                autoSaveInfo={autoSaveInfo}
-                onOpenAutoSaveFolder={handleOpenAutoSaveFolder}
+                onHidePanel={() =>
+                  updateUserPrefs({ panels: { ...userPrefs.panels, library: false } })
+                }
               />
             </div>
-          </div>
+          )}
+        </div>
 
-        {/* VIEW: Dedicated Library */}
-        {activeView === 'library' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* VIEW: Dedicated Recordings */}
+        {!userPrefs.compactMode && activeView === 'library' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             <div className="lg:col-span-5">
               <LibraryPanel
                 recordings={recordings}
@@ -669,8 +767,6 @@ export default function App() {
                 onImportAudio={handleImportAudio}
                 onRestoreZip={handleRestoreZip}
                 isExportingZip={isExportingZip}
-                autoSaveInfo={autoSaveInfo}
-                onOpenAutoSaveFolder={handleOpenAutoSaveFolder}
               />
             </div>
             <div className="lg:col-span-7 hidden lg:block">
@@ -678,12 +774,12 @@ export default function App() {
                 <RecordingDetail
                   recording={selectedRecording}
                   config={config}
-                  advancedMode={advancedMode}
                   eqSettings={userPrefs.eqSettings}
                   playbackRate={userPrefs.playbackRate}
                   onPlaybackRateChange={(playbackRate) => updateUserPrefs({ playbackRate })}
+                  jumpToTimeRequest={jumpToTimeRequest}
                   onUpdate={(u) => void handleUpdateRecording(u)}
-                  onDelete={(id) => void handleSoftDelete(id)}
+                  onDelete={handleRequestDelete}
                   onStartVoiceOver={(rec) => {
                     setVoiceOverTarget(rec);
                     navigateTo('recorder');
@@ -693,20 +789,20 @@ export default function App() {
                   }
                 />
               ) : (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                  Select any recording on the left to play back, mix 8 sound channels, trim, generate offline notes, or export.
+                <div className="studio-card border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Select a recording to play, search spoken words, mix 8 channels, transcribe chapters, or export.
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {/* VIEW: Manager Console & Phase 5 Deployment (lazy-loaded & precached offline) */}
-        {(activeView === 'manage' || activeView === 'deploy') && (
+        {/* VIEW: Settings & Deploy */}
+        {!userPrefs.compactMode && (activeView === 'manage' || activeView === 'deploy') && (
           <Suspense
             fallback={
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                Loading view…
+              <div className="studio-card border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
+                Loading settings…
               </div>
             }
           >
@@ -719,10 +815,10 @@ export default function App() {
                 autoSaveInfo={autoSaveInfo}
                 onOpenAutoSaveFolder={handleOpenAutoSaveFolder}
                 onChangeAutoSaveFolder={() => void handleChangeAutoSaveFolder()}
-                recordingFormat={userPrefs.recordingFormat}
-                onRecordingFormatChange={(recordingFormat) =>
-                  updateUserPrefs({ recordingFormat })
-                }
+                themeMode={themeMode}
+                onThemeModeChange={setThemeMode}
+                deleteBehavior={userPrefs.deleteBehavior}
+                onDeleteBehaviorChange={(deleteBehavior) => updateUserPrefs({ deleteBehavior })}
               />
             )}
             {activeView === 'deploy' && <DeployPanel config={config} />}
@@ -730,29 +826,37 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Native Bottom Sheet for Recording Playback / AI / Trim / Stems */}
+      {/* Delete Choice Prompt Modal */}
+      {pendingDeleteItem && (
+        <DeleteChoiceModal
+          recording={pendingDeleteItem}
+          onConfirm={handleConfirmDeleteModal}
+          onCancel={() => setPendingDeleteItem(null)}
+        />
+      )}
+
+      {/* Mobile Bottom Sheet Detail */}
       {mobileSheetOpen && selectedRecording && (
         <div
-          className="fixed inset-0 z-50 lg:hidden flex flex-col justify-end bg-slate-950/50 backdrop-blur-xs"
+          className="fixed inset-0 z-50 lg:hidden flex flex-col justify-end bg-slate-950/60 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
-          aria-label="Recording playback and notes"
         >
           <button
             type="button"
-            aria-label="Dismiss playback sheet"
+            aria-label="Dismiss sheet"
             onClick={() => setMobileSheetOpen(false)}
             className="flex-1 w-full cursor-default"
           />
           <RecordingDetail
             recording={selectedRecording}
             config={config}
-            advancedMode={advancedMode}
             eqSettings={userPrefs.eqSettings}
             playbackRate={userPrefs.playbackRate}
             onPlaybackRateChange={(playbackRate) => updateUserPrefs({ playbackRate })}
+            jumpToTimeRequest={jumpToTimeRequest}
             onUpdate={(u) => void handleUpdateRecording(u)}
-            onDelete={(id) => void handleSoftDelete(id)}
+            onDelete={handleRequestDelete}
             onStartVoiceOver={(rec) => {
               setVoiceOverTarget(rec);
               setMobileSheetOpen(false);
@@ -767,11 +871,11 @@ export default function App() {
         </div>
       )}
 
-      {/* Mobile Saved Recording Quick-Open Toast */}
+      {/* Mobile Saved Toast */}
       {savedMobileItem && !mobileSheetOpen && (
         <div
           role="status"
-          className="fixed bottom-24 left-4 right-4 z-40 lg:hidden flex items-center justify-between gap-3 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-3 text-xs shadow-lg"
+          className="fixed bottom-20 left-3 right-3 z-40 lg:hidden flex items-center justify-between gap-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-3.5 py-2.5 text-xs shadow-lg"
         >
           <span className="truncate">Saved “{savedMobileItem.title}”</span>
           <div className="flex items-center gap-2 shrink-0">
@@ -786,22 +890,18 @@ export default function App() {
             >
               Open
             </button>
-            <button
-              type="button"
-              onClick={() => setSavedMobileItem(null)}
-              className="text-slate-300 dark:text-slate-600 font-medium cursor-pointer"
-            >
-              Dismiss
+            <button type="button" onClick={() => setSavedMobileItem(null)} className="cursor-pointer">
+              Close
             </button>
           </div>
         </div>
       )}
 
-      {/* Undo Delete Safety Toast */}
+      {/* Undo Trash Toast */}
       {undoDeleteItem && (
         <div
           role="status"
-          className="fixed bottom-20 md:bottom-6 right-4 z-40 flex items-center gap-3 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-3 text-xs shadow-lg"
+          className="fixed bottom-20 md:bottom-5 right-4 z-40 flex items-center gap-3 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2.5 text-xs shadow-lg"
         >
           <span>Moved “{undoDeleteItem.title}” to Trash.</span>
           <button
@@ -815,75 +915,83 @@ export default function App() {
         </div>
       )}
 
-      {/* Offline Status Banner */}
       <OfflineIndicator />
 
-      {/* Mobile Native Fixed Bottom Dock */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[4rem] pt-1 pb-[calc(0.35rem+env(safe-area-inset-bottom,0px))] bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 items-center px-2"
-      >
-        <button
-          type="button"
-          onClick={() => navigateTo('recorder')}
-          className={`flex flex-col items-center justify-center min-h-[48px] text-[11px] font-medium cursor-pointer ${
-            activeView === 'recorder'
-              ? 'text-blue-600 dark:text-blue-400'
-              : 'text-slate-500 dark:text-slate-400'
-          }`}
+      {/* Compact Interactive Mobile Bottom Dock */}
+      {!userPrefs.compactMode && (
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-30 h-14 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 items-center px-2"
         >
-          <Mic className="w-5 h-5" aria-hidden="true" />
-          <span className="mt-0.5">Recorder</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            if (activeView !== 'recorder') navigateTo('recorder');
-            setMobileRecordTrigger((n) => n + 1);
-          }}
-          aria-label={recordingStatus === 'idle' ? 'Quick start recording' : 'Stop recording'}
-          className="flex flex-col items-center justify-center min-h-[48px] cursor-pointer"
-        >
-          <span
-            className={`w-11 h-11 rounded-full flex items-center justify-center text-white shadow-sm ${
-              recordingStatus === 'idle' ? 'bg-red-600' : 'bg-slate-900 dark:bg-red-700'
+          <button
+            type="button"
+            onClick={() => navigateTo('recorder')}
+            className={`flex flex-col items-center justify-center text-[10px] font-medium cursor-pointer ${
+              activeView === 'recorder' ? 'text-blue-600 dark:text-sky-400' : 'text-slate-500'
             }`}
           >
-            {recordingStatus === 'idle' ? (
-              <Mic className="w-5 h-5" aria-hidden="true" />
-            ) : (
-              <Square className="w-4 h-4 fill-current" aria-hidden="true" />
-            )}
-          </span>
-        </button>
+            <Mic className="w-4 h-4" />
+            <span className="mt-0.5">Studio</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => navigateTo('library')}
-          className={`flex flex-col items-center justify-center min-h-[48px] text-[11px] font-medium cursor-pointer ${
-            activeView === 'library'
-              ? 'text-blue-600 dark:text-blue-400'
-              : 'text-slate-500 dark:text-slate-400'
-          }`}
-        >
-          <FolderOpen className="w-5 h-5" aria-hidden="true" />
-          <span className="mt-0.5">Library</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (activeView !== 'recorder') navigateTo('recorder');
+              setMobileRecordTrigger((n) => n + 1);
+            }}
+            aria-label={recordingStatus === 'idle' ? 'Quick start recording' : 'Stop recording'}
+            className="flex items-center justify-center cursor-pointer"
+          >
+            <span
+              className={`w-10 h-10 rounded-full flex items-center justify-center text-white shadow-md ${
+                recordingStatus === 'idle' ? 'bg-red-600' : 'bg-slate-900 dark:bg-red-600'
+              }`}
+            >
+              {recordingStatus === 'idle' ? (
+                <Mic className="w-4 h-4" />
+              ) : (
+                <Square className="w-3.5 h-3.5 fill-current" />
+              )}
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => navigateTo('manage')}
-          className={`flex flex-col items-center justify-center min-h-[48px] text-[11px] font-medium cursor-pointer ${
-            activeView === 'manage' || activeView === 'deploy'
-              ? 'text-blue-600 dark:text-blue-400'
-              : 'text-slate-500 dark:text-slate-400'
-          }`}
-        >
-          <Settings className="w-5 h-5" aria-hidden="true" />
-          <span className="mt-0.5">Manage</span>
-        </button>
-      </nav>
+          <button
+            type="button"
+            onClick={() => navigateTo('library')}
+            className={`flex flex-col items-center justify-center text-[10px] font-medium cursor-pointer ${
+              activeView === 'library' ? 'text-blue-600 dark:text-sky-400' : 'text-slate-500'
+            }`}
+          >
+            <FolderOpen className="w-4 h-4" />
+            <span className="mt-0.5">Recordings</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateTo('manage')}
+            className={`flex flex-col items-center justify-center text-[10px] font-medium cursor-pointer ${
+              activeView === 'manage' || activeView === 'deploy' ? 'text-blue-600 dark:text-sky-400' : 'text-slate-500'
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+            <span className="mt-0.5">Settings</span>
+          </button>
+        </nav>
+      )}
+
+      {userPrefs.compactMode && (
+        <div className="fixed bottom-2 right-2 z-30">
+          <button
+            type="button"
+            onClick={() => handleCompactModeChange(false)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[11px] font-medium cursor-pointer md:hidden"
+          >
+            <Maximize2 className="w-3 h-3" />
+            Full View
+          </button>
+        </div>
+      )}
     </div>
   );
 }

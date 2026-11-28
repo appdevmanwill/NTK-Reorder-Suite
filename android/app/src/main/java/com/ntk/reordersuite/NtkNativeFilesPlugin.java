@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.StatFs;
 import android.provider.MediaStore;
 import android.util.Base64;
 import androidx.core.content.FileProvider;
@@ -24,6 +25,9 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -71,6 +75,31 @@ public class NtkNativeFilesPlugin extends Plugin {
         return "webm";
     }
 
+    private static byte[] buildWavHeader(long dataByteLength, int sampleRate, int channels) {
+        int numChannels = Math.max(1, Math.min(2, channels));
+        int safeRate = Math.max(8000, sampleRate);
+        long safeData = Math.max(0L, dataByteLength);
+        int bitsPerSample = 16;
+        int byteRate = (safeRate * numChannels * bitsPerSample) / 8;
+        int blockAlign = (numChannels * bitsPerSample) / 8;
+
+        ByteBuffer buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        buf.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt((int) (36L + safeData));
+        buf.put("WAVE".getBytes(StandardCharsets.US_ASCII));
+        buf.put("fmt ".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt(16);
+        buf.putShort((short) 1);
+        buf.putShort((short) numChannels);
+        buf.putInt(safeRate);
+        buf.putInt(byteRate);
+        buf.putShort((short) blockAlign);
+        buf.putShort((short) bitsPerSample);
+        buf.put("data".getBytes(StandardCharsets.US_ASCII));
+        buf.putInt((int) safeData);
+        return buf.array();
+    }
+
     private File getLiveAutoSaveDir() {
         File base = getContext().getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
         if (base == null) {
@@ -81,6 +110,18 @@ public class NtkNativeFilesPlugin extends Plugin {
             liveDir.mkdirs();
         }
         return liveDir;
+    }
+
+    private File getAppRecordingsDir() {
+        File dl = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dl == null) {
+            dl = new File(getContext().getFilesDir(), "exports");
+        }
+        File rec = new File(new File(dl, "NTK Reorder Suite"), "Recordings");
+        if (!rec.exists()) {
+            rec.mkdirs();
+        }
+        return rec;
     }
 
     private static void writeJsonAtomic(File target, JSONObject obj) throws Exception {
@@ -115,6 +156,56 @@ public class NtkNativeFilesPlugin extends Plugin {
         }
     }
 
+    private String streamFileToRecordings(String filename, String mimeType, File sourceFile) throws Exception {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = getContext().getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+            values.put(
+                MediaStore.Downloads.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/NTK Reorder Suite/Recordings"
+            );
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                throw new IllegalStateException("Unable to create file in Downloads.");
+            }
+            try (
+                FileInputStream in = new FileInputStream(sourceFile);
+                OutputStream out = resolver.openOutputStream(uri)
+            ) {
+                if (out == null) {
+                    throw new IllegalStateException("Unable to open Downloads output stream.");
+                }
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+            values.clear();
+            values.put(MediaStore.Downloads.IS_PENDING, 0);
+            resolver.update(uri, values, null, null);
+            return uri.toString();
+        }
+
+        File appDir = getAppRecordingsDir();
+        File target = new File(appDir, filename);
+        try (FileInputStream in = new FileInputStream(sourceFile); FileOutputStream fos = new FileOutputStream(target)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                fos.write(buf, 0, n);
+            }
+            fos.flush();
+            fos.getFD().sync();
+        }
+        return target.getAbsolutePath();
+    }
+
     private String saveBytesToRecordings(String filename, String mimeType, byte[] bytes) throws Exception {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContext().getContentResolver();
@@ -141,18 +232,10 @@ public class NtkNativeFilesPlugin extends Plugin {
             values.clear();
             values.put(MediaStore.Downloads.IS_PENDING, 0);
             resolver.update(uri, values, null, null);
-            return "Downloads/NTK Reorder Suite/Recordings/" + filename;
+            return uri.toString();
         }
 
-        File dir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-        if (dir == null) {
-            dir = new File(getContext().getFilesDir(), "exports");
-        }
-        File appDir = new File(new File(dir, "NTK Reorder Suite"), "Recordings");
-        if (!appDir.exists()) {
-            appDir.mkdirs();
-        }
-        File target = new File(appDir, filename);
+        File target = new File(getAppRecordingsDir(), filename);
         try (FileOutputStream fos = new FileOutputStream(target)) {
             fos.write(bytes);
             fos.flush();
@@ -164,19 +247,71 @@ public class NtkNativeFilesPlugin extends Plugin {
     @PluginMethod
     public void getAutoSaveInfo(PluginCall call) {
         File liveDir = getLiveAutoSaveDir();
-        String recordingsDir;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            recordingsDir = "Downloads/NTK Reorder Suite/Recordings";
-        } else {
-            File dl = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            File rec = new File(new File(dl != null ? dl : getContext().getFilesDir(), "NTK Reorder Suite"), "Recordings");
-            recordingsDir = rec.getAbsolutePath();
-        }
+        String recordingsDir = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            ? "Downloads/NTK Reorder Suite/Recordings"
+            : getAppRecordingsDir().getAbsolutePath();
         JSObject ret = new JSObject();
         ret.put("recordingsDir", recordingsDir);
         ret.put("liveDir", liveDir.getAbsolutePath());
         ret.put("platform", "android");
         ret.put("canChangeFolder", false);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getDiskSpace(PluginCall call) {
+        try {
+            File dir = getLiveAutoSaveDir();
+            StatFs stat = new StatFs(dir.getAbsolutePath());
+            long freeBytes = stat.getAvailableBytes();
+            long totalBytes = stat.getTotalBytes();
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("freeBytes", freeBytes);
+            ret.put("totalBytes", totalBytes);
+            ret.put("recordingsDir", dir.getAbsolutePath());
+            call.resolve(ret);
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("freeBytes", 0);
+            ret.put("totalBytes", 0);
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void startForegroundRecording(PluginCall call) {
+        try {
+            String title = call.getString("title", "Recording to local storage");
+            Intent svc = new Intent(getContext(), NtkRecordingService.class);
+            svc.putExtra(NtkRecordingService.EXTRA_TITLE, title);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                getContext().startForegroundService(svc);
+            } else {
+                getContext().startService(svc);
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", ex.getMessage());
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void stopForegroundRecording(PluginCall call) {
+        try {
+            Intent svc = new Intent(getContext(), NtkRecordingService.class);
+            getContext().stopService(svc);
+        } catch (Exception ignored) {
+            // Non-fatal
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
         call.resolve(ret);
     }
 
@@ -210,7 +345,15 @@ public class NtkNativeFilesPlugin extends Plugin {
             File audioFile = new File(liveDir, audioFileName);
             File metaFile = new File(liveDir, "LIVE_" + draftId + ".meta.json");
 
-            if (!audioFile.exists()) {
+            String headerBase64 = call.getString("headerBase64", "");
+            if (headerBase64 != null && !headerBase64.isEmpty()) {
+                byte[] headerBytes = Base64.decode(headerBase64, Base64.DEFAULT);
+                try (FileOutputStream fos = new FileOutputStream(audioFile, false)) {
+                    fos.write(headerBytes);
+                    fos.flush();
+                    fos.getFD().sync();
+                }
+            } else if (!audioFile.exists()) {
                 audioFile.createNewFile();
             }
 
@@ -340,27 +483,82 @@ public class NtkNativeFilesPlugin extends Plugin {
                 audioFile = new File(liveDir, "LIVE_" + draftId + "." + ext);
             }
 
-            byte[] bytes;
+            // Patch WAV header directly on flash storage if finalizing a streamed WAV draft
+            JSObject wavPatch = call.getObject("patchWavHeader");
+            if (wavPatch != null && audioFile.exists()) {
+                long dataLen = wavPatch.getLong("dataByteLength");
+                int sr = wavPatch.getInteger("sampleRate", 48000);
+                int ch = wavPatch.getInteger("channels", 1);
+                byte[] hdr = buildWavHeader(dataLen, sr, ch);
+                try (RandomAccessFile raf = new RandomAccessFile(audioFile, "rw")) {
+                    raf.seek(0);
+                    raf.write(hdr);
+                    raf.getFD().sync();
+                }
+            }
+
+            long sizeBytes = 0;
+            String savedFilePath;
             String base64Final = call.getString("base64Final");
             if (base64Final != null && !base64Final.isEmpty()) {
-                bytes = Base64.decode(base64Final, Base64.DEFAULT);
+                byte[] bytes = Base64.decode(base64Final, Base64.DEFAULT);
+                sizeBytes = bytes.length;
+                savedFilePath = saveBytesToRecordings(finalName, mimeType, bytes);
             } else if (audioFile.exists()) {
-                bytes = readAllBytes(audioFile);
+                sizeBytes = audioFile.length();
+                savedFilePath = streamFileToRecordings(finalName, mimeType, audioFile);
             } else {
                 call.reject("No audio data to finalize.");
                 return;
             }
 
-            String savedFilePath = saveBytesToRecordings(finalName, mimeType, bytes);
             if (audioFile.exists()) audioFile.delete();
             if (metaFile.exists()) metaFile.delete();
 
             JSObject ret = new JSObject();
             ret.put("ok", true);
             ret.put("savedFilePath", savedFilePath);
+            ret.put("sizeBytes", sizeBytes);
             call.resolve(ret);
         } catch (Exception ex) {
             call.reject("finalizeLiveDraft failed: " + ex.getMessage(), ex);
+        }
+    }
+
+    @PluginMethod
+    public void deleteRecordingFile(PluginCall call) {
+        String target = call.getString("filePath", "");
+        if (target == null || target.trim().isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            boolean deleted = false;
+            if (target.startsWith("content://")) {
+                int rows = getContext().getContentResolver().delete(Uri.parse(target), null, null);
+                deleted = rows > 0;
+            } else {
+                File f = new File(target);
+                File liveBase = getLiveAutoSaveDir().getCanonicalFile();
+                File recBase = getAppRecordingsDir().getCanonicalFile();
+                File canon = f.getCanonicalFile();
+                if (
+                    canon.getPath().startsWith(liveBase.getPath() + File.separator) ||
+                    canon.getPath().startsWith(recBase.getPath() + File.separator)
+                ) {
+                    deleted = !canon.exists() || canon.delete();
+                }
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", deleted);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", ex.getMessage());
+            call.resolve(ret);
         }
     }
 
@@ -412,12 +610,13 @@ public class NtkNativeFilesPlugin extends Plugin {
                 call.reject("Draft audio file not found.");
                 return;
             }
-            byte[] bytes = readAllBytes(audioFile);
-            String base64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+            byte[] bytes = audioFile.length() <= 32 * 1024 * 1024 ? readAllBytes(audioFile) : null;
+            String base64 = bytes != null ? Base64.encodeToString(bytes, Base64.NO_WRAP) : "";
 
             JSObject ret = new JSObject();
             ret.put("ok", true);
             ret.put("base64Data", base64);
+            ret.put("sizeBytes", audioFile.length());
             ret.put("metaJson", meta.toString());
             ret.put("audioPath", audioFile.getAbsolutePath());
             call.resolve(ret);

@@ -1,4 +1,4 @@
-import type { EqSettings, RecordingFormat, RecordingItem, StemLevels } from '../types';
+import type { EqSettings, RecordingBitrateKbps, RecordingFormat, RecordingItem, StemLevels } from '../types';
 import { detectSilenceBounds, encodePcmToWav, planAudioChunks } from './audioMath';
 import { detectSpeechSegmentsOffline } from './offlineNotesEngine';
 import {
@@ -6,6 +6,47 @@ import {
   isStemMixModified,
   normalizeStemLevels,
 } from './stemMixerEngine';
+import { getDesktopBridge, getDesktopLocalMediaUrl, saveOrDownloadBlob } from '../utils/nativeBridge';
+
+/**
+ * Resolves a playable URL for any recording.
+ * On Desktop, disk-streamed recordings stream directly from disk via Range HTTP so multi-hour files seek instantly without RAM bloat.
+ */
+export function resolveRecordingPlaybackInfo(recording: RecordingItem): {
+  url: string | null;
+  revokeOnCleanup: boolean;
+} {
+  if (recording.audioBlob && recording.audioBlob.size > 0) {
+    return { url: URL.createObjectURL(recording.audioBlob), revokeOnCleanup: true };
+  }
+  const diskUrl = getDesktopLocalMediaUrl(recording.localFilePath);
+  if (diskUrl) {
+    return { url: diskUrl, revokeOnCleanup: false };
+  }
+  return { url: null, revokeOnCleanup: false };
+}
+
+/**
+ * Retrieves an inspectable Blob for DSP export, waveform extraction, or targeted transcription.
+ */
+export async function getRecordingSourceBlob(recording: RecordingItem): Promise<Blob | null> {
+  const candidate =
+    recording.rawAudioBlob && recording.rawAudioBlob.size > 0
+      ? recording.rawAudioBlob
+      : recording.audioBlob && recording.audioBlob.size > 0
+        ? recording.audioBlob
+        : null;
+  if (candidate) return candidate;
+
+  const desktop = getDesktopBridge();
+  if (desktop?.readFileSlice && recording.localFilePath) {
+    const res = await desktop.readFileSlice({ filePath: recording.localFilePath }).catch(() => null);
+    if (res?.ok && res.bytes && res.bytes.length > 0) {
+      return new Blob([Uint8Array.from(res.bytes)], { type: recording.mimeType || 'audio/mpeg' });
+    }
+  }
+  return null;
+}
 
 export async function decodeBlobToAudioBuffer(blob: Blob): Promise<AudioBuffer> {
   const arrayBuffer = await blob.arrayBuffer();
@@ -123,13 +164,21 @@ export async function renderProcessedAudioBuffer(
 export async function exportRecordingAsWav(
   recording: RecordingItem,
   eqSettings?: EqSettings,
-  stemLevels?: StemLevels
+  stemLevels?: StemLevels,
+  overrideRange?: { startSec: number; endSec: number }
 ): Promise<Blob> {
-  const sourceBlob = recording.rawAudioBlob || recording.audioBlob;
+  const sourceBlob = await getRecordingSourceBlob(recording);
+  if (!sourceBlob) throw new Error('Audio file could not be loaded for export.');
   const decoded = await decodeBlobToAudioBuffer(sourceBlob);
+  const start = overrideRange ? overrideRange.startSec : recording.trimStartSec;
+  const end = overrideRange
+    ? overrideRange.endSec
+    : recording.trimEndSec > 0
+      ? recording.trimEndSec
+      : decoded.duration;
   const rendered = await renderProcessedAudioBuffer(decoded, {
-    trimStartSec: recording.trimStartSec,
-    trimEndSec: recording.trimEndSec > 0 ? recording.trimEndSec : decoded.duration,
+    trimStartSec: start,
+    trimEndSec: end,
     eqSettings,
     stemLevels,
   });
@@ -150,7 +199,10 @@ export function getAudioExtensionFromMime(mimeType: string): string {
   return 'webm';
 }
 
-async function encodeAudioBufferToMp3(rendered: AudioBuffer): Promise<Blob> {
+async function encodeAudioBufferToMp3(
+  rendered: AudioBuffer,
+  bitrateKbps: RecordingBitrateKbps = 128
+): Promise<Blob> {
   const toPcm16 = (samples: Float32Array): Int16Array => {
     const pcm16 = new Int16Array(samples.length);
     for (let i = 0; i < samples.length; i++) {
@@ -165,7 +217,7 @@ async function encodeAudioBufferToMp3(rendered: AudioBuffer): Promise<Blob> {
   const rightPcm = isStereo ? toPcm16(rendered.getChannelData(1)) : null;
 
   const { Mp3Encoder } = await import('@breezystack/lamejs');
-  const encoder = new Mp3Encoder(isStereo ? 2 : 1, rendered.sampleRate, 128);
+  const encoder = new Mp3Encoder(isStereo ? 2 : 1, rendered.sampleRate, bitrateKbps);
   const mp3Chunks: BlobPart[] = [];
   const blockSize = 1152;
   for (let i = 0; i < leftPcm.length; i += blockSize) {
@@ -241,19 +293,94 @@ export async function encodeBlobToTargetFormat(
 export async function exportRecordingAsMp3(
   recording: RecordingItem,
   eqSettings?: EqSettings,
-  stemLevels?: StemLevels
+  stemLevels?: StemLevels,
+  overrideRange?: { startSec: number; endSec: number },
+  bitrateKbps: RecordingBitrateKbps = 128
 ): Promise<Blob> {
-  const sourceBlob = recording.rawAudioBlob || recording.audioBlob;
+  const sourceBlob = await getRecordingSourceBlob(recording);
+  if (!sourceBlob) throw new Error('Audio file could not be loaded for MP3 export.');
   const decoded = await decodeBlobToAudioBuffer(sourceBlob);
+  const start = overrideRange ? overrideRange.startSec : recording.trimStartSec;
+  const end = overrideRange
+    ? overrideRange.endSec
+    : recording.trimEndSec > 0
+      ? recording.trimEndSec
+      : decoded.duration;
   const rendered = await renderProcessedAudioBuffer(decoded, {
-    trimStartSec: recording.trimStartSec,
-    trimEndSec: recording.trimEndSec > 0 ? recording.trimEndSec : decoded.duration,
+    trimStartSec: start,
+    trimEndSec: end,
     eqSettings,
     stemLevels,
     targetSampleRate: 44100,
   });
 
-  return encodeAudioBufferToMp3(rendered);
+  return encodeAudioBufferToMp3(rendered, bitrateKbps);
+}
+
+/**
+ * Novice one-click audio repair: cuts <85 Hz rumble, regulates volume cleanly to -16 dBFS RMS,
+ * and soft-limits peaks at -1 dBTP.
+ */
+export async function repairAndNormalizeAudioBlob(
+  recording: RecordingItem
+): Promise<{ blob: Blob; mimeType: string }> {
+  const sourceBlob = await getRecordingSourceBlob(recording);
+  if (!sourceBlob) throw new Error('Audio file is unavailable for repair.');
+  const decoded = await decodeBlobToAudioBuffer(sourceBlob);
+  const sampleRate = decoded.sampleRate;
+  const offline = new OfflineAudioContext(1, decoded.length, sampleRate);
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+
+  const hp = offline.createBiquadFilter();
+  hp.type = 'highpass';
+  hp.frequency.value = 85;
+  hp.Q.value = 0.7;
+
+  const presence = offline.createBiquadFilter();
+  presence.type = 'peaking';
+  presence.frequency.value = 2600;
+  presence.Q.value = 1.1;
+  presence.gain.value = 2.0;
+
+  const comp = offline.createDynamicsCompressor();
+  comp.threshold.value = -20;
+  comp.knee.value = 20;
+  comp.ratio.value = 3.0;
+  comp.attack.value = 0.01;
+  comp.release.value = 0.2;
+
+  src.connect(hp).connect(presence).connect(comp).connect(offline.destination);
+  src.start(0);
+  const filtered = await offline.startRendering();
+  const data = filtered.getChannelData(0);
+
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < data.length; i++) {
+    const abs = Math.abs(data[i]);
+    if (abs > peak) peak = abs;
+    sumSq += data[i] * data[i];
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, data.length));
+  const targetRms = 0.16; // ~ -16 dBFS speech comfort level
+  let makeup = rms > 0.002 ? targetRms / rms : 1.0;
+  makeup = Math.min(3.8, Math.max(0.4, makeup));
+  if (peak * makeup > 0.89) {
+    makeup = 0.89 / peak;
+  }
+
+  for (let i = 0; i < data.length; i++) {
+    const s = data[i] * makeup;
+    data[i] = Math.max(-0.92, Math.min(0.92, s));
+  }
+
+  const resampled =
+    filtered.sampleRate !== 44100
+      ? await renderProcessedAudioBuffer(filtered, { targetSampleRate: 44100 })
+      : filtered;
+  const mp3Blob = await encodeAudioBufferToMp3(resampled, 128);
+  return { blob: mp3Blob, mimeType: 'audio/mpeg' };
 }
 
 export async function analyzeRecordingSegmentsOffline(
@@ -318,14 +445,14 @@ export async function sliceAudioBlobForApi(
       const wavBytes = encodePcmToWav(rendered.getChannelData(0), 16000);
       results.push({
         blob: new Blob([Uint8Array.from(wavBytes)], { type: 'audio/wav' }),
-        startSec: plan.startSec,
-        endSec: plan.endSec,
+        startSec: effectiveStart + plan.startSec,
+        endSec: effectiveStart + plan.endSec,
         filename: `chunk-${plan.index + 1}.wav`,
       });
     }
     return results;
   } catch {
-    return [{ blob, startSec: 0, endSec: 0, filename: 'chunk-1.webm' }];
+    return [{ blob, startSec: trimStartSec, endSec: trimEndSec, filename: 'chunk-1.webm' }];
   }
 }
 
@@ -354,8 +481,6 @@ export function createDemoWavBlob(): Blob {
   const wav = encodePcmToWav(samples, sampleRate);
   return new Blob([Uint8Array.from(wav)], { type: 'audio/wav' });
 }
-
-import { saveOrDownloadBlob } from '../utils/nativeBridge';
 
 export function triggerFileDownload(blob: Blob, filename: string): void {
   void saveOrDownloadBlob(blob, filename);

@@ -2,20 +2,27 @@ export type PoolType = 'stt' | 'llm' | 'stems';
 
 export type STTProviderId =
   | 'gemini-builtin'
+  | 'gemini-api'
   | 'groq'
+  | 'openrouter'
+  | 'mistral'
   | 'cloudflare-ai'
   | 'assemblyai'
   | 'deepgram'
-  | 'mistral'
+  | 'local-whisper'
+  | 'local-openai'
   | 'custom-openai';
 
 export type LLMProviderId =
   | 'gemini-builtin'
+  | 'gemini-api'
   | 'groq'
+  | 'openrouter'
   | 'cerebras'
   | 'cloudflare-ai'
-  | 'openrouter'
   | 'mistral'
+  | 'local-ollama'
+  | 'local-openai'
   | 'custom-openai';
 
 export type StemProviderId = 'huggingface-demucs' | 'custom-stem-api';
@@ -30,14 +37,74 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 
 export type RecordingFormat = 'mp3' | 'wav' | 'webm';
 
+export type RecordingBitrateKbps = 64 | 96 | 128 | 192 | 320;
+
+export type EqVisualStyle = 'knobs' | 'faders' | 'curve' | 'simple' | 'rack' | 'classic';
+
+export type VisualizerStyle = 'waveform' | 'spectrum' | 'vu' | 'oscilloscope' | 'radial' | 'minimal';
+
+export type DeleteBehavior = 'ask' | 'app-only' | 'app-and-disk';
+
+export interface PanelVisibility {
+  volumeBar: boolean;
+  sessionDetails: boolean;
+  equalizer: boolean;
+  liveMixer: boolean;
+  library: boolean;
+}
+
+export interface CustomStudioPreset {
+  id: string;
+  name: string;
+  eqSettings: EqSettings;
+  stemLevels: StemLevels;
+  createdAt: number;
+}
+
+export interface LocalAiKeyEntry {
+  id: string;
+  pool: PoolType;
+  provider: ProviderId;
+  label: string;
+  apiKey: string;
+  maskedKey: string;
+  accountId?: string;
+  model?: string;
+  baseUrl?: string;
+  enabled: boolean;
+  createdAt: number;
+  lastError?: string | null;
+}
+
+export interface DetectedLocalModel {
+  engine: 'ollama' | 'lmstudio' | 'localai' | 'whisper-server' | 'whisper-cli';
+  name: string;
+  endpoint: string;
+  capabilities: Array<'stt' | 'llm'>;
+  status: 'ready' | 'available';
+  detail?: string;
+}
+
 export interface UserPreferences {
   recordingFormat: RecordingFormat;
+  recordingBitrateKbps: RecordingBitrateKbps;
   eqSettings: EqSettings;
+  eqStyle: EqVisualStyle;
+  visualizerStyle: VisualizerStyle;
+  liveStemLevels: StemLevels;
   selectedDeviceId: string;
   defaultFolder: RecordingItem['folder'];
   workerTag: string;
   liveDictationEnabled: boolean;
   playbackRate: number;
+  compactMode: boolean;
+  alwaysOnTop: boolean;
+  voxAutoPauseEnabled: boolean;
+  voxThresholdDb: number;
+  voxSilenceDelaySec: number;
+  deleteBehavior: DeleteBehavior;
+  panels: PanelVisibility;
+  customPresets: CustomStudioPreset[];
   profiles: string[];
   activeProfile: string;
 }
@@ -142,6 +209,7 @@ export interface OfficePolicies {
   appName: string;
   officeGreeting: string;
   defaultLanguage: string;
+  nonStopRecording: boolean;
   maxDurationMinutes: number;
   autoStopSilenceMinutes: number;
   retentionDays: 0 | 1 | 7 | 30;
@@ -189,6 +257,9 @@ export interface EqSettings {
   noiseGateThreshold: number;
   noiseGateEnabled: boolean;
   compressorEnabled: boolean;
+  autoNormalizerEnabled: boolean;
+  normalizerTargetDb: number;
+  bypassProcessing?: boolean;
   bakeLiveEq: boolean;
   headphoneMonitor: boolean;
   monitorVolume?: number;
@@ -261,6 +332,10 @@ export interface RecordingItem {
   eqSnapshot?: EqSettings;
   stemLevels?: StemLevels;
   localFilePath?: string;
+  storageMode?: 'disk' | 'indexeddb';
+  pendingDiskDelete?: boolean;
+  clipEvents?: number[];
+  recordingBitrateKbps?: number;
   deletedAt: number | null;
   isDemo?: boolean;
 }

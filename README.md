@@ -1,57 +1,26 @@
-# NTK Reorder Suite
+# NTK Reorder Suite v2.0.0
 
-Offline-first voice recorder, 8-channel audio studio, and workplace notes app available as a Progressive Web App (PWA), Windows Installer/Portable desktop app, Linux `.deb`/Portable app, and Android 8.0+ APK.
+Pro-novice **Rule-Based & Hybrid** voice recorder, live 8-channel instrument/voice mixer, and marathon **Direct-to-Disk** studio for **Windows**, **Linux**, **Android (8.0 to Latest)**, and **PWA**.
 
-Core recording, live headphone monitoring, 7-band EQ, 8-channel stem isolation, power-outage disk auto-save, WAV/MP3/WebM encoding, waveform trimming, speech segment detection, and rule-based workplace notes run 100% locally with zero internet or API keys required.
+## Highlights in v2.0.0
 
-## Key Capabilities
+- **Non-Stop 6–12+ Hour Direct-to-Disk Recording:** Unlimited non-stop recording by default (with quick toggle in Session Details & Settings), incremental low-RAM MP3/WAV disk streaming, instant stop/save, live disk hours-remaining gauge, and Android Foreground Service support so recordings stay alive when the screen locks.
+- **Smart Auto-Pause / Auto-Resume (VOX):** Optional toggle (off by default) that automatically pauses during prolonged silence and resumes the instant sound returns.
+- **Real-Time Auto-Normalizer & Noise Control:** Smooth broadcast-style speech level regulator, hysteresis noise gate, compressor/limiter, A/B dry/wet bypass, and one-click Volume Control bar directly below the recording buttons.
+- **6 Equalizer Styles & 6 Live Visualizers:** Switch between Rotary Knobs, Vertical Faders, Interactive Curve Graph, Simple 3-Tone, LED Rack, and Classic EQ — paired with Waveform, Spectrum Bars, LED VU, Ribbon Oscilloscope, Radial Halo, and Minimal visualizers.
+- **Live 8-Channel Input Instrument & Voice Balance:** Tone down drums, keyboard, trumpet, bass, or backup singers while recording & monitoring live, with saveable custom studio presets.
+- **Compact Mini-Monitor & Global Shortcuts:** Collapse into a tiny studio monitor strip (with Always-on-Top pin, tray guard, and `Ctrl+Shift+R/P/M` shortcuts) plus compact interactive mobile layout.
+- **Rule-Based or Hybrid AI + Local Model Scanner:** Switch cleanly between 100% Offline Rule-Based and Hybrid mode in Settings, connect 100% free APIs (Groq, OpenRouter `:free`, Gemini Free, Mistral, Cloudflare AI, Hugging Face) or auto-detected local models (Ollama, LM Studio, LocalAI, Whisper).
+- **Targeted Flag/Range Transcription & Spoken-Word Jump Search:** Transcribe specific Start→End or Moment Flag sections, search any spoken word, and click straight to the exact second it started.
+- **Flexible Delete & Empty Trash:** Choose whether deleting removes only from the Recorder list or also deletes the actual PC/device file (with *Remember choice* & in-app Empty Trash).
 
-- **Self-Sufficient Multi-Platform Targets:**
-  - Windows Installer (`.exe`) and zero-install Windows Portable (`.exe`, optional adjacent `NTK-Data` USB mode).
-  - Linux Debian/Ubuntu `.deb` package and portable `.tar.gz` bundle.
-  - Android APK supporting Android 8.0 (API 26) through latest Android (API 36).
-  - Installable offline PWA + standalone local server (`npm run start:offline`).
-- **Power-Outage Auto-Save & Editable Moment Flags:**
-  - Streams live audio to local storage (`fsync` every 2 seconds on desktop; flash `FileDescriptor.sync()` + IndexedDB chunk log on Android) so sudden shutdowns or power cuts trigger a one-click recovery banner on relaunch.
-  - Displays your active auto-save folder path with one-click **Open Folder** and **Change** controls.
-  - Supports adding, editing, and deleting Moment Flags both during recording and after saving.
-- **Selectable Recording Format & Persistent Preferences:**
-  - Choose `MP3`, `WAV`, or `WebM` directly before recording.
-  - Automatically remembers your recording format, 7-band EQ curve, presets, live monitor level, microphone selection, auto-save folder, theme (`System` / `Light` / `Dark`), playback speed, and dictation preferences across launches.
-- **Smooth Live Headphone Monitoring & 8-Channel Mixer:**
-  - Interactive-latency monitoring with RMS hysteresis noise gate, soft vocal compressor, `-1.5 dB` limiter, bypassed WebRTC voice-chopping filters, and stereo Mid/Side upmixing.
-  - **8-Channel Individual Sound Mixer** (`Lead Voice`, `Backup Voice`, `Drums`, `Bass`, `Keyboard / Piano`, `Trumpet / Brass`, `Guitar`, `Other / Room`) with Solo/Mute, `Low` toggles, and deterministic offline export.
-- **Optional Online AI Mode (Off by Default):**
-  - Enable inside **Manage** when internet and API keys are supplied for multi-provider rotation (`Groq`, `Deepgram`, `AssemblyAI`, `Cerebras`, `Cloudflare AI`, `Mistral`, `OpenRouter`, `Gemini`, custom HTTPS OpenAI-compatible endpoints, and Hugging Face Gradio Demucs Spaces).
-
-## Prerequisites & Commands
-
-- **Node.js** `20+` (or `22+`) and **npm**
-- **Android builds:** JDK 21 and Android SDK (API 36). Signed release APKs read credentials from gitignored `android/keystore.properties` (copy [android/keystore.properties.example](android/keystore.properties.example)) or `NTK_KEYSTORE_*` environment variables.
+## Commands
 
 ```bash
-# 1. Install dependencies
 npm install
-
-# 2. Run development server (Vite + Express on http://localhost:3000)
-npm run dev
-
-# 3. Typecheck & unit tests
 npm run lint
 npm test
-
-# 4. Build production client PWA + bundled Node server
 npm run build
-
-# 5. Start full optional server or zero-dependency offline server
-npm start
-npm run start:offline
 ```
 
-## Optional Production Security Configuration
-
-When hosting over a network, configure optional environment variables (see [.env.example](.env.example)):
-
-- `ADMIN_ACCESS_TOKEN`: Protects mutating `/api/config/*` and `/api/keys*` routes with timing-safe `X-Admin-Token` authentication.
-- `CONFIG_ENCRYPTION_KEY`: Supplies the passphrase for AES-256-GCM encryption of optional provider keys saved in `data/config.json`.
-- `APP_URL`: Sets your canonical origin for CSRF Origin checks.
+Signed Android release builds read keystore credentials from gitignored `android/keystore.properties` (see [android/keystore.properties.example](android/keystore.properties.example)) or `NTK_KEYSTORE_*` environment variables.

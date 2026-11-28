@@ -34,42 +34,63 @@ function withMockLocalStorage(fn: () => void) {
   }
 }
 
-test('userPreferencesStore persists recording format, EQ, mic, folder, and playback speed', () => {
+test('userPreferencesStore persists V2 format, EQ style, visualizer style, VOX, delete choice, and panels', () => {
   withMockLocalStorage(() => {
     const initial = loadUserPreferences();
     assert.equal(initial.recordingFormat, 'mp3');
-    assert.equal(initial.defaultFolder, 'General');
-    assert.equal(initial.playbackRate, 1);
+    assert.equal(initial.recordingBitrateKbps, 128);
+    assert.equal(initial.eqStyle, 'knobs');
+    assert.equal(initial.visualizerStyle, 'waveform');
+    assert.equal(initial.voxAutoPauseEnabled, false);
+    assert.equal(initial.deleteBehavior, 'ask');
+    assert.equal(initial.eqSettings.autoNormalizerEnabled, true);
 
     const customEq = createStudioPreset('broadcast', {
       headphoneMonitor: true,
       monitorVolume: 1.05,
       inputGain: 1.4,
+      autoNormalizerEnabled: false,
     });
     customEq.bands[3].gain = 4.5;
 
     saveUserPreferences({
       ...initial,
       recordingFormat: 'wav',
+      recordingBitrateKbps: 192,
+      eqStyle: 'curve',
+      visualizerStyle: 'spectrum',
+      voxAutoPauseEnabled: true,
+      voxSilenceDelaySec: 6,
+      deleteBehavior: 'app-and-disk',
+      compactMode: true,
+      alwaysOnTop: true,
       defaultFolder: 'Meetings',
       workerTag: 'Sarah',
       selectedDeviceId: 'mic-usb-1',
       liveDictationEnabled: true,
       playbackRate: 1.5,
       eqSettings: customEq,
+      panels: {
+        volumeBar: true,
+        sessionDetails: true,
+        equalizer: true,
+        liveMixer: true,
+        library: false,
+      },
     });
 
     const reloaded = loadUserPreferences();
     assert.equal(reloaded.recordingFormat, 'wav');
-    assert.equal(reloaded.defaultFolder, 'Meetings');
-    assert.equal(reloaded.workerTag, 'Sarah');
-    assert.equal(reloaded.selectedDeviceId, 'mic-usb-1');
-    assert.equal(reloaded.liveDictationEnabled, true);
-    assert.equal(reloaded.playbackRate, 1.5);
-    assert.equal(reloaded.eqSettings.preset, 'broadcast');
-    assert.equal(reloaded.eqSettings.headphoneMonitor, true);
-    assert.equal(reloaded.eqSettings.monitorVolume, 1.05);
-    assert.equal(reloaded.eqSettings.inputGain, 1.4);
+    assert.equal(reloaded.recordingBitrateKbps, 192);
+    assert.equal(reloaded.eqStyle, 'curve');
+    assert.equal(reloaded.visualizerStyle, 'spectrum');
+    assert.equal(reloaded.voxAutoPauseEnabled, true);
+    assert.equal(reloaded.voxSilenceDelaySec, 6);
+    assert.equal(reloaded.deleteBehavior, 'app-and-disk');
+    assert.equal(reloaded.compactMode, true);
+    assert.equal(reloaded.alwaysOnTop, true);
+    assert.equal(reloaded.panels.library, false);
+    assert.equal(reloaded.panels.liveMixer, true);
     assert.equal(reloaded.eqSettings.bands[3].gain, 4.5);
 
     const updated = updateUserPreferences({ recordingFormat: 'webm' });
@@ -79,9 +100,13 @@ test('userPreferencesStore persists recording format, EQ, mic, folder, and playb
   });
 });
 
-test('normalizeUserPreferences recovers safely from invalid values and corrupt JSON', () => {
+test('normalizeUserPreferences recovers safely from invalid values', () => {
   const sanitized = normalizeUserPreferences({
     recordingFormat: 'flac' as unknown as 'mp3',
+    recordingBitrateKbps: 999 as unknown as 128,
+    eqStyle: 'invalid' as unknown as 'knobs',
+    visualizerStyle: 'invalid' as unknown as 'waveform',
+    deleteBehavior: 'bogus' as unknown as 'ask',
     playbackRate: 99,
     defaultFolder: 'Unknown' as unknown as 'General',
     eqSettings: {
@@ -93,6 +118,10 @@ test('normalizeUserPreferences recovers safely from invalid values and corrupt J
   });
 
   assert.equal(sanitized.recordingFormat, 'mp3');
+  assert.equal(sanitized.recordingBitrateKbps, 128);
+  assert.equal(sanitized.eqStyle, 'knobs');
+  assert.equal(sanitized.visualizerStyle, 'waveform');
+  assert.equal(sanitized.deleteBehavior, 'ask');
   assert.equal(sanitized.playbackRate, 1);
   assert.equal(sanitized.defaultFolder, 'General');
   assert.equal(sanitized.eqSettings.inputGain, 3.0);

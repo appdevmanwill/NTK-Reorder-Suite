@@ -42,6 +42,7 @@ const upload = multer({
 const VALID_POOLS: PoolType[] = ['stt', 'llm', 'stems'];
 const VALID_PROVIDERS: ProviderId[] = [
   'gemini-builtin',
+  'gemini-api',
   'groq',
   'cloudflare-ai',
   'assemblyai',
@@ -49,6 +50,9 @@ const VALID_PROVIDERS: ProviderId[] = [
   'mistral',
   'cerebras',
   'openrouter',
+  'local-ollama',
+  'local-whisper',
+  'local-openai',
   'custom-openai',
   'huggingface-demucs',
   'custom-stem-api',
@@ -177,6 +181,83 @@ async function startServer() {
     });
   });
 
+  // Local AI & Whisper model scanner (Ollama, LM Studio, LocalAI, Whisper HTTP)
+  app.get('/api/local-models', async (_req, res) => {
+    const probe = async (url: string) => {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), 900);
+      try {
+        const r = await fetch(url, { signal: c.signal });
+        return r.ok ? await r.json().catch(() => ({ ok: true })) : null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(t);
+      }
+    };
+    const [ollama, lmStudio, localAi, whisperSrv] = await Promise.all([
+      probe('http://127.0.0.1:11434/api/tags'),
+      probe('http://127.0.0.1:1234/v1/models'),
+      probe('http://127.0.0.1:8080/v1/models'),
+      probe('http://127.0.0.1:8178/'),
+    ]);
+    const models: Array<{
+      engine: string;
+      name: string;
+      endpoint: string;
+      capabilities: string[];
+      status: string;
+      detail: string;
+    }> = [];
+    if (ollama && Array.isArray((ollama as { models?: Array<{ name?: string }> }).models)) {
+      for (const m of (ollama as { models: Array<{ name?: string }> }).models.slice(0, 6)) {
+        models.push({
+          engine: 'ollama',
+          name: m.name || 'Ollama Model',
+          endpoint: 'http://127.0.0.1:11434',
+          capabilities: ['llm'],
+          status: 'ready',
+          detail: 'Running locally on Ollama (127.0.0.1:11434)',
+        });
+      }
+    }
+    if (lmStudio && Array.isArray((lmStudio as { data?: Array<{ id?: string }> }).data)) {
+      for (const m of (lmStudio as { data: Array<{ id?: string }> }).data.slice(0, 4)) {
+        models.push({
+          engine: 'lmstudio',
+          name: m.id || 'LM Studio Model',
+          endpoint: 'http://127.0.0.1:1234/v1',
+          capabilities: ['llm'],
+          status: 'ready',
+          detail: 'Running locally on LM Studio (127.0.0.1:1234)',
+        });
+      }
+    }
+    if (localAi && Array.isArray((localAi as { data?: Array<{ id?: string }> }).data)) {
+      for (const m of (localAi as { data: Array<{ id?: string }> }).data.slice(0, 4)) {
+        models.push({
+          engine: 'localai',
+          name: m.id || 'LocalAI Model',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          capabilities: /whisper/i.test(String(m.id || '')) ? ['stt'] : ['llm'],
+          status: 'ready',
+          detail: 'Running locally on LocalAI (127.0.0.1:8080)',
+        });
+      }
+    }
+    if (whisperSrv) {
+      models.push({
+        engine: 'whisper-server',
+        name: 'whisper.cpp HTTP Server',
+        endpoint: 'http://127.0.0.1:8178/inference',
+        capabilities: ['stt'],
+        status: 'ready',
+        detail: 'Local Whisper speech server (port 8178)',
+      });
+    }
+    res.json({ ok: true, models });
+  });
+
   // Public config (masked keys only — zero raw secrets ever leave the server)
   app.get('/api/config', (_req, res) => {
     res.json(configStore.getPublicConfig());
@@ -217,8 +298,11 @@ async function startServer() {
     if (typeof body.defaultLanguage === 'string') {
       sanitized.defaultLanguage = body.defaultLanguage.trim().slice(0, 16);
     }
+    if (typeof body.nonStopRecording === 'boolean') {
+      sanitized.nonStopRecording = body.nonStopRecording;
+    }
     if (typeof body.maxDurationMinutes === 'number' && Number.isFinite(body.maxDurationMinutes)) {
-      sanitized.maxDurationMinutes = Math.min(240, Math.max(1, Math.round(body.maxDurationMinutes)));
+      sanitized.maxDurationMinutes = Math.min(1440, Math.max(0, Math.round(body.maxDurationMinutes)));
     }
     if (typeof body.autoStopSilenceMinutes === 'number' && Number.isFinite(body.autoStopSilenceMinutes)) {
       sanitized.autoStopSilenceMinutes = Math.min(60, Math.max(0, Math.round(body.autoStopSilenceMinutes)));

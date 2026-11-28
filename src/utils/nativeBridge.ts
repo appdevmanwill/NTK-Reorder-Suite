@@ -1,4 +1,5 @@
-import type { Bookmark, RecordingItem, ThemeMode } from '../types';
+import type { Bookmark, DetectedLocalModel, RecordingItem, ThemeMode } from '../types';
+import type { WavHeaderInfo } from '../audio/streamingDiskEncoder';
 
 export interface AutoSaveFolderInfo {
   baseDir?: string;
@@ -7,6 +8,13 @@ export interface AutoSaveFolderInfo {
   platform: string;
   isPortableData?: boolean;
   canChangeFolder?: boolean;
+}
+
+export interface DiskSpaceInfo {
+  ok: boolean;
+  freeBytes: number;
+  totalBytes: number;
+  recordingsDir?: string;
 }
 
 export interface DiskRecoverySummary {
@@ -23,11 +31,36 @@ export interface DiskRecoverySummary {
   bookmarks: Bookmark[];
 }
 
+export interface DesktopAiRequestPayload {
+  url: string;
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  jsonBody?: unknown;
+  binaryBody?: Uint8Array;
+  multipartAudio?: {
+    fieldName?: string;
+    filename: string;
+    mimeType: string;
+    bytes: Uint8Array;
+    fields?: Record<string, string | number | undefined>;
+  };
+  timeoutMs?: number;
+}
+
+export interface DesktopAiResponsePayload {
+  ok: boolean;
+  status: number;
+  text: string;
+  json?: unknown;
+  error?: string;
+}
+
 export interface NtkDesktopBridge {
   isDesktop?: boolean;
   platform?: string;
   setTheme?: (mode: ThemeMode, isDark: boolean) => void;
   getAutoSaveInfo?: () => Promise<AutoSaveFolderInfo>;
+  getDiskSpace?: () => Promise<DiskSpaceInfo>;
   openAutoSaveFolder?: (target?: 'recordings' | 'live' | 'base') => Promise<{ ok: boolean; path?: string }>;
   chooseAutoSaveFolder?: () => Promise<{ canceled: boolean; info: AutoSaveFolderInfo }>;
   liveStart?: (payload: {
@@ -38,6 +71,7 @@ export interface NtkDesktopBridge {
     mimeType: string;
     startedAt: number;
     bookmarks: Bookmark[];
+    headerBytes?: Uint8Array;
   }) => Promise<{ ok: boolean; audioPath?: string; liveDir?: string; recordingsDir?: string }>;
   liveAppend?: (payload: {
     draftId: string;
@@ -66,17 +100,41 @@ export interface NtkDesktopBridge {
     durationSec?: number;
     bookmarks?: Bookmark[];
     finalBytes?: Uint8Array;
-  }) => Promise<{ ok: boolean; savedFilePath?: string; recordingsDir?: string }>;
+    patchWavHeader?: WavHeaderInfo;
+  }) => Promise<{ ok: boolean; savedFilePath?: string; recordingsDir?: string; sizeBytes?: number }>;
   liveDiscard?: (draftId: string) => Promise<{ ok: boolean }>;
   liveListRecovery?: () => Promise<DiskRecoverySummary[]>;
-  liveReadRecovery?: (
-    draftId: string
-  ) => Promise<{ ok: boolean; bytes?: Uint8Array; meta?: DiskRecoverySummary; audioPath?: string }>;
+  liveReadRecovery?: (draftId: string) => Promise<{
+    ok: boolean;
+    bytes?: Uint8Array;
+    sizeBytes?: number;
+    tooLargeForInline?: boolean;
+    meta?: DiskRecoverySummary;
+    audioPath?: string;
+  }>;
+  deleteDiskFile?: (payload: {
+    filePath: string;
+    permanent?: boolean;
+  }) => Promise<{ ok: boolean; alreadyGone?: boolean; error?: string }>;
+  readFileSlice?: (payload: {
+    filePath: string;
+    startByte?: number;
+    lengthBytes?: number;
+  }) => Promise<{ ok: boolean; bytes?: Uint8Array; totalSize?: number; error?: string }>;
+  setCompactMode?: (payload: { compact: boolean; alwaysOnTop?: boolean }) => Promise<{ ok: boolean }>;
+  setAlwaysOnTop?: (alwaysOnTop: boolean) => Promise<{ ok: boolean }>;
+  setRecordingState?: (state: 'idle' | 'recording' | 'paused') => void;
+  onGlobalShortcut?: (cb: (action: 'toggle-record' | 'toggle-pause' | 'mark-flag') => void) => () => void;
+  scanLocalModels?: () => Promise<{ ok: boolean; models: DetectedLocalModel[]; scannedAt: number }>;
+  aiRequest?: (payload: DesktopAiRequestPayload) => Promise<DesktopAiResponsePayload>;
 }
 
 export interface NtkNativeFilesPlugin {
   requestMicrophonePermission: () => Promise<{ granted: boolean }>;
   getAutoSaveInfo?: () => Promise<AutoSaveFolderInfo>;
+  getDiskSpace?: () => Promise<DiskSpaceInfo>;
+  startForegroundRecording?: (opts: { title?: string }) => Promise<{ ok: boolean }>;
+  stopForegroundRecording?: () => Promise<{ ok: boolean }>;
   startLiveDraft?: (opts: {
     draftId: string;
     title: string;
@@ -85,6 +143,7 @@ export interface NtkNativeFilesPlugin {
     mimeType: string;
     startedAt: number;
     bookmarksJson: string;
+    headerBase64?: string;
   }) => Promise<{ ok: boolean; audioPath?: string; liveDir?: string }>;
   appendLiveChunk?: (opts: {
     draftId: string;
@@ -108,11 +167,17 @@ export interface NtkNativeFilesPlugin {
     title: string;
     mimeType: string;
     base64Final?: string;
-  }) => Promise<{ ok: boolean; savedFilePath?: string }>;
+    patchWavHeader?: WavHeaderInfo;
+  }) => Promise<{ ok: boolean; savedFilePath?: string; sizeBytes?: number }>;
+  deleteRecordingFile?: (opts: { filePath: string }) => Promise<{ ok: boolean; error?: string }>;
   listLiveDrafts?: () => Promise<{ drafts?: DiskRecoverySummary[] }>;
-  readLiveDraft?: (opts: {
-    draftId: string;
-  }) => Promise<{ ok: boolean; base64Data?: string; metaJson?: string; audioPath?: string }>;
+  readLiveDraft?: (opts: { draftId: string }) => Promise<{
+    ok: boolean;
+    base64Data?: string;
+    sizeBytes?: number;
+    metaJson?: string;
+    audioPath?: string;
+  }>;
   discardLiveDraft?: (opts: { draftId: string }) => Promise<{ ok: boolean }>;
   saveExportFile: (opts: {
     filename: string;
@@ -173,6 +238,62 @@ export function getNtkNativeFilesPlugin(): NtkNativeFilesPlugin | null {
   }
 }
 
+export function getDesktopLocalMediaUrl(localFilePath?: string): string | null {
+  if (!localFilePath || !isElectronDesktop()) return null;
+  if (typeof window === 'undefined') return null;
+  return `${window.location.origin}/__local-media__?file=${encodeURIComponent(localFilePath)}`;
+}
+
+export async function getAvailableDiskSpace(): Promise<DiskSpaceInfo | null> {
+  const desktop = getDesktopBridge();
+  if (desktop?.getDiskSpace) {
+    try {
+      return await desktop.getDiskSpace();
+    } catch {
+      // Ignore
+    }
+  }
+  const nativeFiles = isCapacitorNative() ? getNtkNativeFilesPlugin() : null;
+  if (nativeFiles?.getDiskSpace) {
+    try {
+      return await nativeFiles.getDiskSpace();
+    } catch {
+      // Ignore
+    }
+  }
+  if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+    try {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === 'number' && typeof est.usage === 'number') {
+        return {
+          ok: true,
+          freeBytes: Math.max(0, est.quota - est.usage),
+          totalBytes: est.quota,
+        };
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  return null;
+}
+
+export async function deleteActualDiskFile(
+  filePath?: string,
+  permanent = false
+): Promise<{ ok: boolean; error?: string }> {
+  if (!filePath) return { ok: true };
+  const desktop = getDesktopBridge();
+  if (desktop?.deleteDiskFile) {
+    return desktop.deleteDiskFile({ filePath, permanent });
+  }
+  const nativeFiles = isCapacitorNative() ? getNtkNativeFilesPlugin() : null;
+  if (nativeFiles?.deleteRecordingFile) {
+    return nativeFiles.deleteRecordingFile({ filePath });
+  }
+  return { ok: true };
+}
+
 export async function syncNativeTheme(mode: ThemeMode, isDark: boolean): Promise<void> {
   const w = getBridgeWindow();
   if (w?.ntkDesktop?.setTheme) {
@@ -205,6 +326,15 @@ export function blobToBase64(blob: Blob): Promise<string> {
     reader.onerror = () => reject(reader.error || new Error('Failed to encode file data'));
     reader.readAsDataURL(blob);
   });
+}
+
+export function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 export function base64ToUint8Array(base64: string): Uint8Array {
@@ -245,7 +375,7 @@ export async function saveOrDownloadBlob(
         method: 'android',
       };
     } catch {
-      // Fall through to anchor download if native save fails
+      // Fall through
     }
   }
 

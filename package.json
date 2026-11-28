@@ -1,8 +1,8 @@
 {
   "name": "ntk-reorder-suite",
   "private": true,
-  "version": "1.0.0",
-  "description": "Offline-first voice recorder and 8-channel audio studio",
+  "version": "2.0.0",
+  "description": "Offline & Hybrid Pro Studio voice recorder, 8-channel audio mixer, and direct-to-disk marathon studio",
   "author": "NTK Group <support@ntk.local>",
   "main": "electron/main.cjs",
   "type": "module",
@@ -16,7 +16,7 @@
     "start": "node dist-server/server.js",
     "start:offline": "node server/offlineServer.mjs",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/keyRotator.test.ts server/gradioDemucs.test.ts src/audio/audioMath.test.ts src/audio/bookmarkUtils.test.ts src/audio/gateMath.test.ts src/audio/stemMixerEngine.test.ts src/audio/offlineNotesEngine.test.ts src/storage/userPreferencesStore.test.ts src/utils/nativeBridge.test.ts src/utils/liveAutoSave.test.ts",
+    "test": "tsx --test server/keyRotator.test.ts server/gradioDemucs.test.ts src/audio/audioMath.test.ts src/audio/bookmarkUtils.test.ts src/audio/gateMath.test.ts src/audio/normalizerMath.test.ts src/audio/voxMath.test.ts src/audio/streamingDiskEncoder.test.ts src/audio/stemMixerEngine.test.ts src/audio/offlineNotesEngine.test.ts src/storage/userPreferencesStore.test.ts src/utils/nativeBridge.test.ts src/utils/liveAutoSave.test.ts src/utils/wordSearch.test.ts",
     "clean": "node -e \"import('fs').then(fs=>{['dist','dist-server','dev-dist'].forEach(d=>fs.rmSync(d,{recursive:true,force:true}))})\""
   },
   "dependencies": {

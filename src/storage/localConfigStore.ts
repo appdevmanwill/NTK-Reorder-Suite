@@ -15,11 +15,12 @@ export function createOfflineDefaultConfig(): PublicAppConfig {
   return {
     policies: {
       appName: 'NTK Reorder Suite',
-      officeGreeting: 'Tap Record, speak clearly, and process audio or notes 100% offline.',
+      officeGreeting: 'Tap Record, speak clearly, and capture hours of clean audio straight to disk.',
       defaultLanguage: 'auto',
-      maxDurationMinutes: 90,
-      autoStopSilenceMinutes: 10,
-      retentionDays: 7,
+      nonStopRecording: true,
+      maxDurationMinutes: 0,
+      autoStopSilenceMinutes: 0,
+      retentionDays: 0,
       showSaveAndClear: true,
       dailyAiQuotaCap: 250,
       rotationStrategy: 'round-robin',
@@ -194,8 +195,11 @@ export function parseSafeConfigImport(rawJson: string): {
     if (typeof p.defaultLanguage === 'string') {
       policies.defaultLanguage = p.defaultLanguage.trim().slice(0, 16);
     }
+    if (typeof p.nonStopRecording === 'boolean') {
+      policies.nonStopRecording = p.nonStopRecording;
+    }
     if (typeof p.maxDurationMinutes === 'number' && Number.isFinite(p.maxDurationMinutes)) {
-      policies.maxDurationMinutes = Math.min(240, Math.max(1, Math.round(p.maxDurationMinutes)));
+      policies.maxDurationMinutes = Math.min(1440, Math.max(0, Math.round(p.maxDurationMinutes)));
     }
     if (typeof p.autoStopSilenceMinutes === 'number' && Number.isFinite(p.autoStopSilenceMinutes)) {
       policies.autoStopSilenceMinutes = Math.min(60, Math.max(0, Math.round(p.autoStopSilenceMinutes)));

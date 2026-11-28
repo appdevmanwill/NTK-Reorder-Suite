@@ -63,29 +63,37 @@ copyRequired(
   'Android APK (8.0+)'
 );
 
-const rootReadme = `NTK Reorder Suite v${VERSION} — Self-Sufficient Offline Releases
-================================================================
+const rootReadme = `NTK Reorder Suite v${VERSION} — Self-Sufficient Offline & Hybrid Studio
+=====================================================================
 
-Every app in this folder runs 100% offline with all fonts, audio tools,
-7-band live equalizer, 8-channel sound mixer, WAV/MP3 export, ZIP backup,
-power-outage auto-save, and rule-based notes built right inside the app.
-Zero internet connection is required on a new computer or phone.
+Every app in this folder runs 100% offline in Rule-Based mode with zero
+internet required, and supports optional Hybrid Free AI & Local Models
+(Ollama, LM Studio, Whisper) inside Settings.
+
+What's New in v${VERSION}
+-------------------------
+- Non-Stop Marathon Recording (6–12+ hours straight to disk, no 90-min limit)
+- Smart Auto-Pause on Silence & Auto-Resume (VOX, optional)
+- Real-Time Auto-Normalizer + One-Click Volume Control Drawer
+- 6 Equalizer Styles (Knobs, Vertical Faders, Curve, 3-Tone, LED Rack, Classic)
+- 6 Live Visualizer Styles + Live 8-Channel Instrument & Voice Balance
+- Compact Mini-Monitor Mode (with Always-on-Top & Ctrl+Shift+R/P/M shortcuts)
+- Targeted Flag/Range Transcription + Spoken-Word Jump-to-Second Search
+- Flexible PC vs App Delete + Empty Trash + Unified Zero-Duplicate Settings
 
 Where Your Recordings Auto-Save Automatically
 ---------------------------------------------
 - Windows Installer & Portable:
     C:\\Users\\<YourName>\\Documents\\NTK Reorder Suite\\Recordings\\
-    (Live 2-second crash/power-outage buffer: ...\\Live-AutoSave\\)
-    *Tip: On Portable, if you create an empty "NTK-Data" folder next to the
-     .exe before launching, files auto-save inside NTK-Data\\Recordings\\.*
-    *You can also click "Open Folder" or "Change" inside the app anytime.*
+    (Live 2-second crash/power-outage stream: ...\\Live-AutoSave\\)
+    *Tip: On Portable, create an empty "NTK-Data" folder next to the .exe
+     before launching to keep all data beside the portable app.*
 - Linux (.deb & Portable):
     ~/Documents/NTK Reorder Suite/Recordings/
-    (Live 2-second crash/power-outage buffer: ~/Documents/NTK Reorder Suite/Live-AutoSave/)
 - Android APK (Android 8.0 to Latest):
     Downloads/NTK Reorder Suite/Recordings/ (Android 10–16)
     App external Downloads/NTK Reorder Suite/Recordings/ (Android 8–9)
-    (Live 2-second flash backup is stored safely and recovered on relaunch)
+    Includes background Foreground Service so screen-off marathon capture keeps running.
 
 Power-Outage Protection & Editable Moment Flags
 -----------------------------------------------

@@ -2,17 +2,24 @@ const {
   app,
   BrowserWindow,
   Menu,
+  Tray,
   desktopCapturer,
   dialog,
+  globalShortcut,
   ipcMain,
+  nativeImage,
   nativeTheme,
   net,
   protocol,
   session,
   shell,
 } = require('electron');
+const { execFile } = require('node:child_process');
+const dns = require('node:dns').promises;
 const fs = require('node:fs');
+const netMod = require('node:net');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const { pathToFileURL } = require('node:url');
 
 const APP_SCHEME = 'app';
@@ -21,7 +28,6 @@ const APP_ORIGIN = `${APP_SCHEME}://${APP_HOST}/`;
 const IS_SMOKE_TEST = process.argv.includes('--ntk-smoke-test');
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 
-// If launched as Windows Portable with an existing NTK-Data folder next to the exe, keep data portable.
 let isPortableDataMode = false;
 if (process.env.PORTABLE_EXECUTABLE_DIR) {
   const portableDataDir = path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'NTK-Data');
@@ -31,7 +37,6 @@ if (process.env.PORTABLE_EXECUTABLE_DIR) {
   }
 }
 
-// Register privileged scheme before app is ready so IndexedDB, Web Audio, MediaRecorder, and ESM work offline.
 protocol.registerSchemesAsPrivileged([
   {
     scheme: APP_SCHEME,
@@ -51,6 +56,10 @@ if (!gotSingleInstanceLock) {
 }
 
 let mainWindow = null;
+let appTray = null;
+let savedNormalBounds = { width: 1240, height: 820 };
+let activeRecordingState = 'idle';
+let isQuittingForce = false;
 const activeLiveStreams = new Map();
 
 function getSettingsPath() {
@@ -98,7 +107,7 @@ function getAutoSavePaths() {
       fs.mkdirSync(candidate, { recursive: true });
       baseDir = candidate;
     } catch {
-      // Fall back to default Documents folder if custom path is unavailable
+      // Fallback to default Documents folder
     }
   }
   const recordingsDir = path.join(baseDir, 'Recordings');
@@ -113,6 +122,42 @@ function getAutoSavePaths() {
     isPortableData: isPortableDataMode,
     canChangeFolder: true,
   };
+}
+
+function isAllowedRecordingDiskPath(candidatePath) {
+  if (!candidatePath || typeof candidatePath !== 'string') return null;
+  const paths = getAutoSavePaths();
+  const resolved = path.resolve(candidatePath);
+  const recPrefix = path.resolve(paths.recordingsDir) + path.sep;
+  const livePrefix = path.resolve(paths.liveDir) + path.sep;
+  if (resolved.startsWith(recPrefix) || resolved.startsWith(livePrefix)) {
+    return resolved;
+  }
+  return null;
+}
+
+function buildWavHeaderBuffer(dataByteLength, sampleRate, channels = 1) {
+  const numChannels = Math.max(1, Math.min(2, channels || 1));
+  const safeRate = Math.max(8000, Math.round(sampleRate || 48000));
+  const safeData = Math.max(0, Math.floor(dataByteLength || 0));
+  const bitsPerSample = 16;
+  const byteRate = (safeRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const buf = Buffer.alloc(44);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + safeData, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(numChannels, 22);
+  buf.writeUInt32LE(safeRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(safeData, 40);
+  return buf;
 }
 
 function sanitizeId(raw) {
@@ -160,15 +205,63 @@ function closeActiveStream(draftId) {
   try {
     fs.fsyncSync(entry.fd);
   } catch {
-    // Ignore fsync failure on close
+    // Ignore
   }
   try {
     fs.closeSync(entry.fd);
   } catch {
-    // Ignore close failure
+    // Ignore
   }
   activeLiveStreams.delete(draftId);
   return entry;
+}
+
+function isLoopbackHost(hostname) {
+  const lower = String(hostname || '').toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1';
+}
+
+function isPrivateIp(ip) {
+  if (netMod.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (netMod.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    return low === '::1' || low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe80');
+  }
+  return true;
+}
+
+async function validateAiUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('Malformed endpoint URL.');
+  }
+  if (isLoopbackHost(parsed.hostname)) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Localhost endpoint must use http:// or https://.');
+    }
+    return parsed.toString();
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Remote AI endpoints must use HTTPS.');
+  }
+  if (netMod.isIP(parsed.hostname) && isPrivateIp(parsed.hostname)) {
+    throw new Error('Private network IP addresses are blocked.');
+  }
+  const addrs = await dns.lookup(parsed.hostname, { all: true }).catch(() => []);
+  if (addrs.some((a) => isPrivateIp(a.address))) {
+    throw new Error('Endpoint resolves to a blocked private address.');
+  }
+  return parsed.toString();
 }
 
 function createAppMenu() {
@@ -178,7 +271,13 @@ function createAppMenu() {
       submenu: [
         { role: 'reload', label: 'Reload Studio' },
         { type: 'separator' },
-        { role: 'quit', label: 'Exit' },
+        {
+          label: 'Exit',
+          click: () => {
+            isQuittingForce = true;
+            app.quit();
+          },
+        },
       ],
     },
     {
@@ -207,6 +306,53 @@ function createAppMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function setupSystemTray() {
+  try {
+    const iconPath = path.join(__dirname, '..', 'build', 'icon.png');
+    if (!fs.existsSync(iconPath)) return;
+    const img = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+    appTray = new Tray(img);
+    appTray.setToolTip('NTK Reorder Suite — Ready');
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: 'Show NTK Reorder Suite',
+        click: () => {
+          if (mainWindow) {
+            mainWindow.show();
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.focus();
+          }
+        },
+      },
+      {
+        label: 'Start / Stop Recording (Ctrl+Shift+R)',
+        click: () => mainWindow?.webContents.send('ntk:global-shortcut', 'toggle-record'),
+      },
+      {
+        label: 'Mark Moment Flag (Ctrl+Shift+M)',
+        click: () => mainWindow?.webContents.send('ntk:global-shortcut', 'mark-flag'),
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit',
+        click: () => {
+          isQuittingForce = true;
+          app.quit();
+        },
+      },
+    ]);
+    appTray.setContextMenu(contextMenu);
+    appTray.on('double-click', () => {
+      if (mainWindow) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  } catch {
+    // Tray optional on headless Linux
+  }
+}
+
 function registerAppProtocol() {
   protocol.handle(APP_SCHEME, async (request) => {
     const reqUrl = new URL(request.url);
@@ -215,6 +361,61 @@ function registerAppProtocol() {
       pathname = decodeURIComponent(reqUrl.pathname || '/');
     } catch {
       return new Response('Bad Request', { status: 400 });
+    }
+
+    // Direct-to-disk streaming media playback with full HTTP Range seeking for multi-hour recordings
+    if (pathname === '/__local-media__') {
+      const requestedPath = reqUrl.searchParams.get('file') || '';
+      const safeFile = isAllowedRecordingDiskPath(requestedPath);
+      if (!safeFile || !fs.existsSync(safeFile)) {
+        return new Response('Not Found', { status: 404 });
+      }
+      const stat = fs.statSync(safeFile);
+      const ext = path.extname(safeFile).toLowerCase();
+      const mimeType =
+        ext === '.mp3'
+          ? 'audio/mpeg'
+          : ext === '.wav'
+            ? 'audio/wav'
+            : ext === '.m4a'
+              ? 'audio/mp4'
+              : ext === '.ogg'
+                ? 'audio/ogg'
+                : 'audio/webm';
+
+      const rangeHeader = request.headers.get('range');
+      if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+        const parts = rangeHeader.replace('bytes=', '').split('-');
+        const start = Math.max(0, Number.parseInt(parts[0], 10) || 0);
+        const end = parts[1] ? Math.min(stat.size - 1, Number.parseInt(parts[1], 10)) : stat.size - 1;
+        if (start > end || start >= stat.size) {
+          return new Response(null, {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${stat.size}` },
+          });
+        }
+        const chunkLen = end - start + 1;
+        const stream = fs.createReadStream(safeFile, { start, end });
+        return new Response(Readable.toWeb(stream), {
+          status: 206,
+          headers: {
+            'Content-Type': mimeType,
+            'Content-Length': String(chunkLen),
+            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+            'Accept-Ranges': 'bytes',
+          },
+        });
+      }
+
+      const stream = fs.createReadStream(safeFile);
+      return new Response(Readable.toWeb(stream), {
+        status: 200,
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(stat.size),
+          'Accept-Ranges': 'bytes',
+        },
+      });
     }
 
     if (pathname === '/api/health') {
@@ -226,22 +427,16 @@ function registerAppProtocol() {
           runtime: 'electron',
           storageOk: true,
         }),
-        {
-          status: 200,
-          headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        }
+        { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8' } }
       );
     }
 
     if (pathname.startsWith('/api/')) {
       return new Response(
         JSON.stringify({
-          error: 'Running in pure offline desktop mode (Optional AI server not enabled).',
+          error: 'Desktop standalone mode: configure free Hybrid API keys or local models directly in Settings.',
         }),
-        {
-          status: 503,
-          headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        }
+        { status: 503, headers: { 'Content-Type': 'application/json; charset=utf-8' } }
       );
     }
 
@@ -273,13 +468,10 @@ function configurePermissionsAndDownloads() {
     'notifications',
   ]);
 
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
-    return allowedPermissions.has(permission);
-  });
-
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(allowedPermissions.has(permission));
-  });
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowedPermissions.has(permission));
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) =>
+    callback(allowedPermissions.has(permission))
+  );
 
   if (typeof session.defaultSession.setDisplayMediaRequestHandler === 'function') {
     session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
@@ -290,7 +482,7 @@ function configurePermissionsAndDownloads() {
           return;
         }
       } catch {
-        // Ignore if display capture is unavailable
+        // Ignore
       }
       callback({});
     });
@@ -305,9 +497,43 @@ function configurePermissionsAndDownloads() {
   });
 }
 
+async function probeJsonEndpoint(url, timeoutMs = 1200) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json().catch(() => ({ ok: true }));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function commandExists(binName) {
+  return new Promise((resolve) => {
+    const checker = process.platform === 'win32' ? 'where' : 'which';
+    execFile(checker, [binName], { timeout: 1500 }, (err, stdout) => {
+      resolve(!err && Boolean(String(stdout || '').trim()));
+    });
+  });
+}
+
 function registerDesktopIpc() {
-  ipcMain.handle('ntk:get-autosave-info', () => {
-    return getAutoSavePaths();
+  ipcMain.handle('ntk:get-autosave-info', () => getAutoSavePaths());
+
+  ipcMain.handle('ntk:get-disk-space', () => {
+    const paths = getAutoSavePaths();
+    try {
+      const stat = fs.statfsSync(paths.recordingsDir);
+      const bsize = Number(stat.bsize || 4096);
+      const freeBytes = Number(stat.bavail || 0) * bsize;
+      const totalBytes = Number(stat.blocks || 0) * bsize;
+      return { ok: true, freeBytes, totalBytes, recordingsDir: paths.recordingsDir };
+    } catch {
+      return { ok: false, freeBytes: 0, totalBytes: 0, recordingsDir: paths.recordingsDir };
+    }
   });
 
   ipcMain.handle('ntk:open-autosave-folder', async (_ev, payload) => {
@@ -333,10 +559,8 @@ function registerDesktopIpc() {
       return { canceled: true, info: current };
     }
     const chosen = path.resolve(res.filePaths[0]);
-    const testRecordings = path.join(chosen, 'Recordings');
-    const testLive = path.join(chosen, 'Live-AutoSave');
-    fs.mkdirSync(testRecordings, { recursive: true });
-    fs.mkdirSync(testLive, { recursive: true });
+    fs.mkdirSync(path.join(chosen, 'Recordings'), { recursive: true });
+    fs.mkdirSync(path.join(chosen, 'Live-AutoSave'), { recursive: true });
 
     const settings = readDesktopSettings();
     settings.autoSaveDir = chosen;
@@ -355,6 +579,17 @@ function registerDesktopIpc() {
     const audioPath = path.join(paths.liveDir, audioFileName);
     const metaPath = path.join(paths.liveDir, metaFileName);
 
+    const fd = fs.openSync(audioPath, 'w+');
+    let initialBytes = 0;
+    if (payload?.headerBytes && (payload.headerBytes instanceof Uint8Array || Array.isArray(payload.headerBytes))) {
+      const hdr = Buffer.from(payload.headerBytes);
+      if (hdr.length > 0) {
+        fs.writeSync(fd, hdr, 0, hdr.length, 0);
+        fs.fsyncSync(fd);
+        initialBytes = hdr.length;
+      }
+    }
+
     const meta = {
       draftId,
       title: String(payload?.title || 'Live Recording'),
@@ -364,18 +599,17 @@ function registerDesktopIpc() {
       startedAt: Number(payload?.startedAt || Date.now()),
       updatedAt: Date.now(),
       durationSec: 0,
-      sizeBytes: 0,
+      sizeBytes: initialBytes,
       audioFileName,
       bookmarks: Array.isArray(payload?.bookmarks) ? payload.bookmarks : [],
     };
 
-    const fd = fs.openSync(audioPath, 'a');
     writeJsonAtomic(metaPath, meta);
     activeLiveStreams.set(draftId, {
       fd,
       audioPath,
       metaPath,
-      sizeBytes: fs.existsSync(audioPath) ? fs.statSync(audioPath).size : 0,
+      sizeBytes: initialBytes,
       meta,
     });
 
@@ -451,11 +685,27 @@ function registerDesktopIpc() {
   ipcMain.handle('ntk:live-finalize', (_ev, payload) => {
     const paths = getAutoSavePaths();
     const draftId = sanitizeId(payload?.draftId);
-    const entry = closeActiveStream(draftId);
+    const entry = activeLiveStreams.get(draftId);
 
-    const ext = mimeToExt(payload?.mimeType || entry?.meta?.mimeType);
-    const titlePart = sanitizeFilenamePart(payload?.title || entry?.meta?.title || 'Recording');
-    const stamp = formatStampForFile(payload?.startedAt || entry?.meta?.startedAt || Date.now());
+    // Patch 44-byte RIFF WAV header in-place on disk so multi-hour WAVs finalize in milliseconds!
+    if (entry && payload?.patchWavHeader && typeof payload.patchWavHeader.dataByteLength === 'number') {
+      try {
+        const hdr = buildWavHeaderBuffer(
+          payload.patchWavHeader.dataByteLength,
+          payload.patchWavHeader.sampleRate,
+          payload.patchWavHeader.channels
+        );
+        fs.writeSync(entry.fd, hdr, 0, hdr.length, 0);
+        fs.fsyncSync(entry.fd);
+      } catch {
+        // Ignore header patch failure
+      }
+    }
+
+    const closed = closeActiveStream(draftId);
+    const ext = mimeToExt(payload?.mimeType || closed?.meta?.mimeType);
+    const titlePart = sanitizeFilenamePart(payload?.title || closed?.meta?.title || 'Recording');
+    const stamp = formatStampForFile(payload?.startedAt || closed?.meta?.startedAt || Date.now());
     const targetPath = uniqueTargetPath(paths.recordingsDir, `${stamp}_${titlePart}`, ext);
 
     const finalBytes = payload?.finalBytes;
@@ -468,19 +718,28 @@ function registerDesktopIpc() {
       } finally {
         fs.closeSync(outFd);
       }
-    } else if (entry && fs.existsSync(entry.audioPath)) {
-      fs.copyFileSync(entry.audioPath, targetPath);
+      if (closed && fs.existsSync(closed.audioPath)) {
+        fs.rmSync(closed.audioPath, { force: true });
+      }
+    } else if (closed && fs.existsSync(closed.audioPath)) {
+      try {
+        fs.renameSync(closed.audioPath, targetPath);
+      } catch {
+        fs.copyFileSync(closed.audioPath, targetPath);
+        fs.rmSync(closed.audioPath, { force: true });
+      }
     }
 
-    if (entry) {
-      fs.rmSync(entry.audioPath, { force: true });
-      fs.rmSync(entry.metaPath, { force: true });
+    if (closed && fs.existsSync(closed.metaPath)) {
+      fs.rmSync(closed.metaPath, { force: true });
     }
 
+    const finalSize = fs.existsSync(targetPath) ? fs.statSync(targetPath).size : 0;
     return {
       ok: true,
       savedFilePath: targetPath,
       recordingsDir: paths.recordingsDir,
+      sizeBytes: finalSize,
     };
   });
 
@@ -529,11 +788,10 @@ function registerDesktopIpc() {
           audioPath,
         });
       } catch {
-        // Ignore malformed metadata
+        // Ignore
       }
     }
 
-    // Also recover orphan audio files if power died before initial meta.json rename
     for (const file of files) {
       if (!file.startsWith('LIVE_') || file.endsWith('.json') || file.endsWith('.tmp')) continue;
       if (claimedAudio.has(file)) continue;
@@ -547,10 +805,16 @@ function registerDesktopIpc() {
         title: `Recovered Power-Loss Recording (${formatStampForFile(stat.mtimeMs)})`,
         workerTag: '',
         folder: 'General',
-        mimeType: file.endsWith('.m4a') ? 'audio/mp4' : 'audio/webm',
+        mimeType: file.endsWith('.mp3')
+          ? 'audio/mpeg'
+          : file.endsWith('.wav')
+            ? 'audio/wav'
+            : file.endsWith('.m4a')
+              ? 'audio/mp4'
+              : 'audio/webm',
         startedAt: stat.birthtimeMs || stat.mtimeMs,
         updatedAt: stat.mtimeMs,
-        durationSec: Math.max(2, Math.round(stat.size / 6000)),
+        durationSec: Math.max(2, Math.round(stat.size / 12000)),
         sizeBytes: stat.size,
         audioFileName: file,
         audioPath,
@@ -598,22 +862,284 @@ function registerDesktopIpc() {
       return { ok: false, error: 'Recovery audio file missing' };
     }
 
-    const bytes = fs.readFileSync(audioPath);
+    const stat = fs.statSync(audioPath);
+    const maxInlineBytes = 48 * 1024 * 1024; // Avoid blowing IPC limit for multi-hour crash recovery
+    const bytes = stat.size <= maxInlineBytes ? new Uint8Array(fs.readFileSync(audioPath)) : undefined;
+
     return {
       ok: true,
-      bytes: new Uint8Array(bytes),
+      bytes,
+      sizeBytes: stat.size,
+      tooLargeForInline: stat.size > maxInlineBytes,
       meta: meta || {
         draftId,
         title: 'Recovered Recording',
         workerTag: '',
         folder: 'General',
-        mimeType: 'audio/webm',
+        mimeType: audioPath.endsWith('.mp3') ? 'audio/mpeg' : audioPath.endsWith('.wav') ? 'audio/wav' : 'audio/webm',
         startedAt: Date.now(),
-        durationSec: Math.max(2, Math.round(bytes.length / 6000)),
+        durationSec: Math.max(2, Math.round(stat.size / 12000)),
         bookmarks: [],
       },
       audioPath,
     };
+  });
+
+  ipcMain.handle('ntk:delete-disk-file', async (_ev, payload) => {
+    const safePath = isAllowedRecordingDiskPath(payload?.filePath);
+    if (!safePath) {
+      return { ok: false, error: 'Refused: path is outside NTK Reorder Suite storage folder.' };
+    }
+    if (!fs.existsSync(safePath)) {
+      return { ok: true, alreadyGone: true };
+    }
+    try {
+      if (payload?.permanent) {
+        fs.rmSync(safePath, { force: true });
+      } else {
+        await shell.trashItem(safePath);
+      }
+      return { ok: true };
+    } catch (err) {
+      try {
+        fs.rmSync(safePath, { force: true });
+        return { ok: true };
+      } catch {
+        return { ok: false, error: err instanceof Error ? err.message : 'Unable to delete file' };
+      }
+    }
+  });
+
+  ipcMain.handle('ntk:read-file-slice', (_ev, payload) => {
+    const safePath = isAllowedRecordingDiskPath(payload?.filePath);
+    if (!safePath || !fs.existsSync(safePath)) {
+      return { ok: false, error: 'File not found on disk' };
+    }
+    const stat = fs.statSync(safePath);
+    const maxRead = 64 * 1024 * 1024;
+    const start = Math.max(0, Number(payload?.startByte || 0));
+    const reqLen = Number(payload?.lengthBytes || stat.size - start);
+    const length = Math.min(maxRead, Math.max(0, Math.min(stat.size - start, reqLen)));
+    const buf = Buffer.alloc(length);
+    const fd = fs.openSync(safePath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, length, start);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { ok: true, bytes: new Uint8Array(buf), totalSize: stat.size };
+  });
+
+  ipcMain.handle('ntk:set-compact-mode', (_ev, payload) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+    const compact = Boolean(payload?.compact);
+    if (compact) {
+      const b = mainWindow.getBounds();
+      if (b.width > 560) savedNormalBounds = b;
+      mainWindow.setMinimumSize(360, 230);
+      mainWindow.setSize(440, 340, true);
+    } else {
+      mainWindow.setMinimumSize(380, 620);
+      mainWindow.setSize(
+        Math.max(960, savedNormalBounds.width || 1240),
+        Math.max(700, savedNormalBounds.height || 820),
+        true
+      );
+    }
+    if (typeof payload?.alwaysOnTop === 'boolean') {
+      mainWindow.setAlwaysOnTop(payload.alwaysOnTop, 'floating');
+    }
+    return { ok: true, compact };
+  });
+
+  ipcMain.handle('ntk:set-always-on-top', (_ev, payload) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+    const flag = Boolean(payload?.alwaysOnTop);
+    mainWindow.setAlwaysOnTop(flag, 'floating');
+    return { ok: true, alwaysOnTop: flag };
+  });
+
+  ipcMain.on('ntk:set-recording-state', (_ev, payload) => {
+    activeRecordingState = payload?.state || 'idle';
+    if (appTray) {
+      appTray.setToolTip(
+        activeRecordingState === 'recording'
+          ? 'NTK Reorder Suite — RECORDING LIVE'
+          : activeRecordingState === 'paused'
+            ? 'NTK Reorder Suite — PAUSED'
+            : 'NTK Reorder Suite — Ready'
+      );
+    }
+  });
+
+  ipcMain.handle('ntk:scan-local-models', async () => {
+    const models = [];
+    const paths = getAutoSavePaths();
+
+    const [ollamaRes, lmStudioRes, localAiRes, whisperSrvRes, whisperFastRes, hasWhisperCli, hasFasterWhisper] =
+      await Promise.all([
+        probeJsonEndpoint('http://127.0.0.1:11434/api/tags'),
+        probeJsonEndpoint('http://127.0.0.1:1234/v1/models'),
+        probeJsonEndpoint('http://127.0.0.1:8080/v1/models'),
+        probeJsonEndpoint('http://127.0.0.1:8178/'),
+        probeJsonEndpoint('http://127.0.0.1:8000/v1/models'),
+        commandExists('whisper-cli').then(async (ok) => ok || (await commandExists('whisper'))),
+        commandExists('faster-whisper'),
+      ]);
+
+    if (ollamaRes && Array.isArray(ollamaRes.models)) {
+      for (const m of ollamaRes.models.slice(0, 8)) {
+        models.push({
+          engine: 'ollama',
+          name: m.name || 'Ollama Local Model',
+          endpoint: 'http://127.0.0.1:11434',
+          capabilities: ['llm'],
+          status: 'ready',
+          detail: 'Running locally on Ollama (127.0.0.1:11434)',
+        });
+      }
+    }
+
+    if (lmStudioRes && Array.isArray(lmStudioRes.data)) {
+      for (const m of lmStudioRes.data.slice(0, 6)) {
+        models.push({
+          engine: 'lmstudio',
+          name: m.id || 'LM Studio Model',
+          endpoint: 'http://127.0.0.1:1234/v1',
+          capabilities: ['llm'],
+          status: 'ready',
+          detail: 'Running locally on LM Studio (127.0.0.1:1234)',
+        });
+      }
+    }
+
+    if (localAiRes && Array.isArray(localAiRes.data)) {
+      for (const m of localAiRes.data.slice(0, 6)) {
+        const id = String(m.id || 'LocalAI Model');
+        const isStt = /whisper/i.test(id);
+        models.push({
+          engine: 'localai',
+          name: id,
+          endpoint: 'http://127.0.0.1:8080/v1',
+          capabilities: isStt ? ['stt'] : ['llm'],
+          status: 'ready',
+          detail: 'Running locally on LocalAI (127.0.0.1:8080)',
+        });
+      }
+    }
+
+    if (whisperSrvRes) {
+      models.push({
+        engine: 'whisper-server',
+        name: 'whisper.cpp HTTP Server',
+        endpoint: 'http://127.0.0.1:8178/inference',
+        capabilities: ['stt'],
+        status: 'ready',
+        detail: 'Local Whisper speech-to-text server detected',
+      });
+    }
+
+    if (whisperFastRes && Array.isArray(whisperFastRes.data)) {
+      for (const m of whisperFastRes.data.slice(0, 4)) {
+        models.push({
+          engine: 'whisper-server',
+          name: m.id || 'Speaches / faster-whisper-server',
+          endpoint: 'http://127.0.0.1:8000/v1',
+          capabilities: ['stt'],
+          status: 'ready',
+          detail: 'OpenAI-compatible local Whisper server (port 8000)',
+        });
+      }
+    }
+
+    if (hasWhisperCli || hasFasterWhisper) {
+      models.push({
+        engine: 'whisper-cli',
+        name: hasWhisperCli ? 'whisper-cli / whisper' : 'faster-whisper CLI',
+        endpoint: 'local-cli',
+        capabilities: ['stt'],
+        status: 'available',
+        detail: 'Installed on PATH — start local HTTP mode for in-app transcription',
+      });
+    }
+
+    // Check Documents/NTK Reorder Suite/Models for offline model files (.gguf / .bin / .onnx)
+    const modelsFolder = path.join(paths.baseDir, 'Models');
+    if (fs.existsSync(modelsFolder)) {
+      const files = fs.readdirSync(modelsFolder).filter((f) => /\.(gguf|bin|onnx)$/i.test(f));
+      for (const file of files.slice(0, 6)) {
+        models.push({
+          engine: 'whisper-cli',
+          name: file,
+          endpoint: path.join(modelsFolder, file),
+          capabilities: /whisper/i.test(file) ? ['stt'] : ['llm'],
+          status: 'available',
+          detail: 'Found in Documents/NTK Reorder Suite/Models',
+        });
+      }
+    }
+
+    return { ok: true, models, scannedAt: Date.now() };
+  });
+
+  ipcMain.handle('ntk:ai-request', async (_ev, payload) => {
+    try {
+      const url = await validateAiUrl(payload?.url);
+      const method = payload?.method || 'POST';
+      const headers = { ...(payload?.headers || {}) };
+      let body;
+
+      if (payload?.multipartAudio) {
+        const form = new FormData();
+        const audioBytes = Uint8Array.from(payload.multipartAudio.bytes || []);
+        form.append(
+          payload.multipartAudio.fieldName || 'file',
+          new Blob([audioBytes], { type: payload.multipartAudio.mimeType || 'audio/wav' }),
+          payload.multipartAudio.filename || 'chunk.wav'
+        );
+        const fields = payload.multipartAudio.fields || {};
+        for (const [k, v] of Object.entries(fields)) {
+          if (v !== undefined && v !== null) form.append(k, String(v));
+        }
+        body = form;
+        delete headers['Content-Type'];
+        delete headers['content-type'];
+      } else if (payload?.binaryBody) {
+        body = Uint8Array.from(payload.binaryBody);
+      } else if (payload?.jsonBody !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        body = JSON.stringify(payload.jsonBody);
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Number(payload?.timeoutMs || 60000));
+      try {
+        const res = await fetch(url, {
+          method,
+          headers,
+          body,
+          signal: controller.signal,
+          redirect: 'error',
+        });
+        const text = await res.text();
+        let json = null;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          // Non-JSON text response
+        }
+        return { ok: res.ok, status: res.status, text, json };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        status: 500,
+        error: err instanceof Error ? err.message : 'Request failed',
+        text: '',
+      };
+    }
   });
 
   if (IS_SMOKE_TEST) {
@@ -622,6 +1148,23 @@ function registerDesktopIpc() {
       const entry = closeActiveStream(draftId);
       return { ok: Boolean(entry), audioPath: entry?.audioPath || null };
     });
+  }
+}
+
+function registerShortcuts() {
+  if (IS_SMOKE_TEST) return;
+  try {
+    globalShortcut.register('CommandOrControl+Shift+R', () => {
+      mainWindow?.webContents.send('ntk:global-shortcut', 'toggle-record');
+    });
+    globalShortcut.register('CommandOrControl+Shift+P', () => {
+      mainWindow?.webContents.send('ntk:global-shortcut', 'toggle-pause');
+    });
+    globalShortcut.register('CommandOrControl+Shift+M', () => {
+      mainWindow?.webContents.send('ntk:global-shortcut', 'mark-flag');
+    });
+  } catch {
+    // Shortcut conflict on user OS is non-fatal
   }
 }
 
@@ -643,6 +1186,30 @@ function createMainWindow() {
       sandbox: true,
       spellcheck: true,
     },
+  });
+
+  win.on('close', (e) => {
+    if (!isQuittingForce && !IS_SMOKE_TEST && activeRecordingState !== 'idle') {
+      e.preventDefault();
+      if (appTray) {
+        win.hide();
+      } else {
+        const choice = dialog.showMessageBoxSync(win, {
+          type: 'warning',
+          buttons: ['Keep Recording (Minimize)', 'Stop & Quit'],
+          defaultId: 0,
+          cancelId: 0,
+          title: 'Recording in Progress',
+          message: 'A live recording is currently active. Audio is safe on disk every 2 seconds.',
+        });
+        if (choice === 1) {
+          isQuittingForce = true;
+          win.close();
+        } else {
+          win.minimize();
+        }
+      }
+    }
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -670,10 +1237,14 @@ function createMainWindow() {
           const root = document.getElementById('root');
           const api = window.ntkDesktop;
           let autoSaveInfo = null;
+          let diskSpace = null;
+          let localScan = null;
           let powerOutageRecoveryOk = false;
           let editedFlagPreserved = false;
           if (api && api.liveStart) {
             autoSaveInfo = await api.getAutoSaveInfo();
+            diskSpace = api.getDiskSpace ? await api.getDiskSpace() : null;
+            localScan = api.scanLocalModels ? await api.scanLocalModels() : null;
             const testId = 'smoke_' + Date.now();
             await api.liveStart({
               draftId: testId,
@@ -712,14 +1283,18 @@ function createMainWindow() {
             );
             await api.liveDiscard(testId);
           }
+          const bodyText = document.body?.innerText || '';
+          const hasFrontClutterTag = bodyText.includes('Local-first storage') || bodyText.includes('Offline Rule-Based Mode');
           return {
             title: document.title,
             rootLength: root ? root.innerHTML.length : 0,
-            hasBodyText: (document.body?.innerText || '').trim().length > 0,
+            hasBodyText: bodyText.trim().length > 0,
+            hasFrontClutterTag,
             isDesktopBridge: Boolean(api && api.isDesktop),
             origin: window.location.origin,
-            hasFormatSelector: Boolean(document.getElementById('rec-format')),
             autoSaveRecordingsDir: autoSaveInfo ? autoSaveInfo.recordingsDir : null,
+            diskFreeOk: Boolean(diskSpace && diskSpace.ok && diskSpace.freeBytes > 0),
+            localScanOk: Boolean(localScan && localScan.ok),
             powerOutageRecoveryOk,
             editedFlagPreserved,
           };
@@ -727,8 +1302,10 @@ function createMainWindow() {
         const ok = Boolean(
           info.rootLength > 100 &&
             info.hasBodyText &&
+            !info.hasFrontClutterTag &&
             info.isDesktopBridge &&
-            info.hasFormatSelector &&
+            info.diskFreeOk &&
+            info.localScanOk &&
             info.powerOutageRecoveryOk &&
             info.editedFlagPreserved &&
             errors.length === 0
@@ -758,25 +1335,32 @@ ipcMain.on('ntk:set-theme', (_event, payload) => {
       mainWindow.setBackgroundColor(isDark ? '#020617' : '#F8FAFC');
     }
   } catch {
-    // Ignore theme sync errors
+    // Ignore
   }
 });
 
 app.on('second-instance', () => {
   if (mainWindow) {
+    mainWindow.show();
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
   }
 });
 
 app.on('before-quit', () => {
+  isQuittingForce = true;
+  globalShortcut.unregisterAll();
   for (const draftId of Array.from(activeLiveStreams.keys())) {
     closeActiveStream(draftId);
   }
 });
 
 app.whenReady().then(() => {
-  if (!IS_SMOKE_TEST) createAppMenu();
+  if (!IS_SMOKE_TEST) {
+    createAppMenu();
+    setupSystemTray();
+    registerShortcuts();
+  }
   registerAppProtocol();
   configurePermissionsAndDownloads();
   registerDesktopIpc();

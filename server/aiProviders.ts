@@ -55,8 +55,10 @@ export async function runTranscriptionWithKey(
 ): Promise<TranscriptionOutput> {
   const cleanMime = mimeType.split(';')[0] || 'audio/webm';
 
-  if (entry.provider === 'gemini-builtin') {
-    const ai = createServerGeminiClient();
+  if (entry.provider === 'gemini-builtin' || entry.provider === 'gemini-api') {
+    const ai = entry.provider === 'gemini-api'
+      ? new GoogleGenAI({ apiKey: entry.apiKey })
+      : createServerGeminiClient();
     const model = entry.model || process.env.GEMINI_STT_MODEL?.trim() || 'gemini-2.5-flash';
     const langHint =
       language && language !== 'auto'
@@ -84,6 +86,40 @@ export async function runTranscriptionWithKey(
       text,
       segments: [{ startSec: 0, endSec: 0, text }],
     };
+  }
+
+  if (entry.provider === 'openrouter') {
+    const model = entry.model || 'google/gemini-2.0-flash-exp:free';
+    const fmt = cleanMime.includes('mp3') ? 'mp3' : 'wav';
+    const res = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${entry.apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': process.env.APP_URL || 'https://ntk-reorder-suite.local',
+        'X-Title': 'NTK Reorder Suite',
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Transcribe this audio accurately. Return only the spoken words.' },
+              { type: 'input_audio', input_audio: { data: audioBuffer.toString('base64'), format: fmt } },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw createAttemptError(errText.slice(0, 180) || res.statusText, res.status);
+    }
+    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    const text = (data.choices?.[0]?.message?.content || '').trim();
+    if (!text) throw createAttemptError('OpenRouter returned an empty transcript.', 502);
+    return { text, segments: [{ startSec: 0, endSec: 0, text }] };
   }
 
   if (entry.provider === 'groq' || entry.provider === 'mistral' || entry.provider === 'custom-openai') {
@@ -287,8 +323,10 @@ export async function runTextAIWithKey(
   instruction: string,
   transcriptText: string
 ): Promise<string> {
-  if (entry.provider === 'gemini-builtin') {
-    const ai = createServerGeminiClient();
+  if (entry.provider === 'gemini-builtin' || entry.provider === 'gemini-api') {
+    const ai = entry.provider === 'gemini-api'
+      ? new GoogleGenAI({ apiKey: entry.apiKey })
+      : createServerGeminiClient();
     const model = entry.model || process.env.GEMINI_LLM_MODEL?.trim() || 'gemini-2.5-flash';
     const response = await ai.models.generateContent({
       model,

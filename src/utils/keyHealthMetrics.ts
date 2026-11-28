@@ -2,14 +2,18 @@ import type { MaskedKeyEntry, PoolType, ProviderId, ProviderQuotaSummary } from 
 
 export const PROVIDER_DISPLAY_NAMES: Record<ProviderId, string> = {
   'gemini-builtin': 'Gemini Built-In',
+  'gemini-api': 'Google Gemini Free',
   groq: 'Groq Free Tier',
+  openrouter: 'OpenRouter (:free)',
   'cloudflare-ai': 'Cloudflare Workers AI',
+  mistral: 'Mistral AI Free',
+  cerebras: 'Cerebras',
   assemblyai: 'AssemblyAI',
   deepgram: 'Deepgram',
-  mistral: 'Mistral AI',
-  cerebras: 'Cerebras',
-  openrouter: 'OpenRouter (:free)',
-  'custom-openai': 'Custom OpenAI HTTPS',
+  'local-whisper': 'Local Whisper',
+  'local-ollama': 'Local Ollama',
+  'local-openai': 'LocalAI / LM Studio',
+  'custom-openai': 'Custom OpenAI Endpoint',
   'huggingface-demucs': 'Hugging Face Demucs',
   'custom-stem-api': 'Custom Stem API',
 };

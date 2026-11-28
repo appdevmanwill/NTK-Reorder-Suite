@@ -1,4 +1,5 @@
 import type { Bookmark, RecordingItem } from '../types';
+import type { WavHeaderInfo } from '../audio/streamingDiskEncoder';
 import {
   appendCrashChunk,
   clearCrashDraft,
@@ -9,11 +10,11 @@ import {
 } from '../storage/recordingDB';
 import {
   base64ToUint8Array,
-  blobToBase64,
   getDesktopBridge,
   getNtkNativeFilesPlugin,
   isCapacitorNative,
   isElectronDesktop,
+  uint8ToBase64,
   type DiskRecoverySummary,
 } from './nativeBridge';
 
@@ -46,7 +47,7 @@ export async function getAutoSaveLocationInfo(): Promise<AutoSaveLocationDisplay
         livePath: info.liveDir,
         description: info.isPortableData
           ? 'Portable NTK-Data folder next to the app'
-          : 'Your Documents → NTK Reorder Suite folder',
+          : 'Documents → NTK Reorder Suite folder',
         canOpenFolder: true,
         canChangeFolder: Boolean(info.canChangeFolder),
         isPortableData: Boolean(info.isPortableData),
@@ -100,6 +101,12 @@ export async function chooseAutoSaveFolder(): Promise<AutoSaveLocationDisplay | 
   return getAutoSaveLocationInfo();
 }
 
+/**
+ * Direct-to-disk streaming controller.
+ * On Desktop and Android, audio chunks stream straight to disk (keeping RAM flat across 6–12+ hours)
+ * without duplicating gigabytes into IndexedDB crash_chunks. On pure Browser web apps, IndexedDB
+ * provides the crash-safe chunk fallback.
+ */
 export class LiveAutoSaveController {
   public readonly draftId: string;
   private mimeType: string;
@@ -141,7 +148,7 @@ export class LiveAutoSaveController {
     return run;
   }
 
-  public start(): Promise<{ diskBacked: boolean }> {
+  public start(headerBytes?: Uint8Array): Promise<{ diskBacked: boolean }> {
     return this.enqueue(async () => {
       const desktop = getDesktopBridge();
       if (desktop?.liveStart) {
@@ -154,9 +161,11 @@ export class LiveAutoSaveController {
             mimeType: this.mimeType,
             startedAt: this.startedAt,
             bookmarks: this.latestMeta.bookmarks,
+            headerBytes,
           });
           this.diskBacked = Boolean(res?.ok);
           this.diskStarted = this.diskBacked;
+          if (headerBytes) this.sizeBytes += headerBytes.byteLength;
           return { diskBacked: this.diskBacked };
         } catch {
           // Continue with IndexedDB
@@ -174,9 +183,11 @@ export class LiveAutoSaveController {
             mimeType: this.mimeType,
             startedAt: this.startedAt,
             bookmarksJson: JSON.stringify(this.latestMeta.bookmarks),
+            headerBase64: headerBytes ? uint8ToBase64(headerBytes) : undefined,
           });
           this.diskBacked = Boolean(res?.ok);
           this.diskStarted = this.diskBacked;
+          if (headerBytes) this.sizeBytes += headerBytes.byteLength;
           return { diskBacked: this.diskBacked };
         } catch {
           // Continue with IndexedDB
@@ -187,25 +198,20 @@ export class LiveAutoSaveController {
     });
   }
 
-  public appendChunk(
-    chunk: Blob,
+  public appendBytes(
+    bytes: Uint8Array,
     meta: LiveMetaSnapshot
   ): Promise<{ sizeBytes: number; savedAt: number; diskBacked: boolean }> {
     this.latestMeta = { ...meta, bookmarks: [...meta.bookmarks] };
     return this.enqueue(async () => {
       const seq = this.seq++;
-      this.sizeBytes += chunk.size;
+      this.sizeBytes += bytes.byteLength;
       let savedAt = Date.now();
       let diskOk = false;
-
-      if (chunk.type) {
-        this.mimeType = chunk.type;
-      }
 
       const desktop = getDesktopBridge();
       if (desktop?.liveAppend && this.diskStarted) {
         try {
-          const bytes = new Uint8Array(await chunk.arrayBuffer());
           const res = await desktop.liveAppend({
             draftId: this.draftId,
             chunkBytes: bytes,
@@ -228,10 +234,9 @@ export class LiveAutoSaveController {
         const nativeFiles = getNtkNativeFilesPlugin();
         if (nativeFiles?.appendLiveChunk) {
           try {
-            const base64Chunk = await blobToBase64(chunk);
             const res = await nativeFiles.appendLiveChunk({
               draftId: this.draftId,
-              base64Chunk,
+              base64Chunk: uint8ToBase64(bytes),
               durationSec: meta.durationSec,
               bookmarksJson: JSON.stringify(meta.bookmarks),
               title: meta.title,
@@ -250,27 +255,41 @@ export class LiveAutoSaveController {
         }
       }
 
-      await appendCrashChunk(
-        {
-          id: 'active_draft',
-          draftId: this.draftId,
-          title: meta.title,
-          workerTag: meta.workerTag,
-          folder: meta.folder,
-          startedAt: this.startedAt,
-          updatedAt: savedAt,
-          durationSec: meta.durationSec,
-          mimeType: this.mimeType,
-          sizeBytes: this.sizeBytes,
-          source: diskOk ? 'disk' : 'indexeddb',
-          bookmarks: meta.bookmarks,
-        },
-        seq,
-        chunk
-      ).catch(() => {});
+      // Only buffer chunks in IndexedDB when NOT already streamed safely to native disk
+      if (!diskOk) {
+        await appendCrashChunk(
+          {
+            id: 'active_draft',
+            draftId: this.draftId,
+            title: meta.title,
+            workerTag: meta.workerTag,
+            folder: meta.folder,
+            startedAt: this.startedAt,
+            updatedAt: savedAt,
+            durationSec: meta.durationSec,
+            mimeType: this.mimeType,
+            sizeBytes: this.sizeBytes,
+            source: 'indexeddb',
+            bookmarks: meta.bookmarks,
+          },
+          seq,
+          new Blob([Uint8Array.from(bytes)], { type: this.mimeType })
+        ).catch(() => {});
+      }
 
       return { sizeBytes: this.sizeBytes, savedAt, diskBacked: diskOk };
     });
+  }
+
+  public async appendChunk(
+    chunk: Blob,
+    meta: LiveMetaSnapshot
+  ): Promise<{ sizeBytes: number; savedAt: number; diskBacked: boolean }> {
+    if (chunk.type) {
+      this.mimeType = chunk.type;
+    }
+    const bytes = new Uint8Array(await chunk.arrayBuffer());
+    return this.appendBytes(bytes, meta);
   }
 
   public updateMetadata(meta: Partial<LiveMetaSnapshot>): Promise<void> {
@@ -308,58 +327,77 @@ export class LiveAutoSaveController {
           .catch(() => {});
       }
 
-      await updateCrashDraftMetadata({
-        title: this.latestMeta.title,
-        workerTag: this.latestMeta.workerTag,
-        folder: this.latestMeta.folder,
-        durationSec: this.latestMeta.durationSec,
-        bookmarks: this.latestMeta.bookmarks,
-      }).catch(() => {});
+      if (!this.diskBacked) {
+        await updateCrashDraftMetadata({
+          title: this.latestMeta.title,
+          workerTag: this.latestMeta.workerTag,
+          folder: this.latestMeta.folder,
+          durationSec: this.latestMeta.durationSec,
+          bookmarks: this.latestMeta.bookmarks,
+        }).catch(() => {});
+      }
     });
   }
 
   public finalize(
-    finalBlob: Blob,
-    meta: LiveMetaSnapshot
-  ): Promise<{ savedFilePath?: string }> {
+    finalBlob: Blob | null,
+    meta: LiveMetaSnapshot,
+    options?: { patchWavHeader?: WavHeaderInfo }
+  ): Promise<{ savedFilePath?: string; sizeBytes?: number }> {
     this.latestMeta = { ...meta, bookmarks: [...meta.bookmarks] };
     return this.enqueue(async () => {
       let savedFilePath: string | undefined;
+      let finalSizeBytes = finalBlob ? finalBlob.size : this.sizeBytes;
 
       const desktop = getDesktopBridge();
       if (desktop?.liveFinalize) {
         try {
-          const finalBytes = new Uint8Array(await finalBlob.arrayBuffer());
+          // If already streamed straight to disk (direct-to-disk), pass no finalBytes -> instant file move!
+          const finalBytes =
+            !this.diskBacked && finalBlob && finalBlob.size > 0
+              ? new Uint8Array(await finalBlob.arrayBuffer())
+              : undefined;
           const res = await desktop.liveFinalize({
             draftId: this.draftId,
             title: meta.title,
             workerTag: meta.workerTag,
             folder: meta.folder,
-            mimeType: finalBlob.type || this.mimeType,
+            mimeType: finalBlob?.type || this.mimeType,
             startedAt: this.startedAt,
             durationSec: meta.durationSec,
             bookmarks: meta.bookmarks,
             finalBytes,
+            patchWavHeader: options?.patchWavHeader,
           });
           if (res?.ok && res.savedFilePath) {
             savedFilePath = res.savedFilePath;
+            if (typeof res.sizeBytes === 'number' && res.sizeBytes > 0) {
+              finalSizeBytes = res.sizeBytes;
+            }
           }
         } catch {
-          // Ignore finalize error; IndexedDB recording still saved
+          // Ignore finalize error
         }
       } else if (isCapacitorNative()) {
         const nativeFiles = getNtkNativeFilesPlugin();
         if (nativeFiles?.finalizeLiveDraft) {
           try {
-            const base64Final = await blobToBase64(finalBlob);
+            const base64Final =
+              !this.diskBacked && finalBlob && finalBlob.size > 0
+                ? uint8ToBase64(new Uint8Array(await finalBlob.arrayBuffer()))
+                : undefined;
             const res = await nativeFiles.finalizeLiveDraft({
               draftId: this.draftId,
               title: meta.title,
-              mimeType: finalBlob.type || this.mimeType,
+              mimeType: finalBlob?.type || this.mimeType,
               base64Final,
+              patchWavHeader: options?.patchWavHeader,
             });
             if (res?.ok && res.savedFilePath) {
               savedFilePath = res.savedFilePath;
+              if (typeof res.sizeBytes === 'number' && res.sizeBytes > 0) {
+                finalSizeBytes = res.sizeBytes;
+              }
             }
           } catch {
             // Ignore finalize error
@@ -368,7 +406,7 @@ export class LiveAutoSaveController {
       }
 
       await clearCrashDraft().catch(() => {});
-      return { savedFilePath };
+      return { savedFilePath, sizeBytes: finalSizeBytes };
     });
   }
 
@@ -461,12 +499,13 @@ export async function restoreRecoverableDraft(draft: CrashDraft): Promise<Record
   let metaDuration = Math.max(1, draft.durationSec || 1);
   let metaBookmarks = Array.isArray(draft.bookmarks) ? [...draft.bookmarks] : [];
   let savedFilePath: string | undefined;
+  let sizeBytes = draft.sizeBytes || 0;
 
   if (draft.source === 'disk' && draft.draftId) {
     const desktop = getDesktopBridge();
-    if (desktop?.liveReadRecovery) {
+    if (desktop?.liveReadRecovery && desktop?.liveFinalize) {
       const readRes = await desktop.liveReadRecovery(draft.draftId);
-      if (readRes?.ok && readRes.bytes) {
+      if (readRes?.ok) {
         if (readRes.meta) {
           metaTitle = readRes.meta.title || metaTitle;
           metaWorker = readRes.meta.workerTag ?? metaWorker;
@@ -477,30 +516,35 @@ export async function restoreRecoverableDraft(draft: CrashDraft): Promise<Record
             metaBookmarks = readRes.meta.bookmarks;
           }
         }
-        blob = new Blob([Uint8Array.from(readRes.bytes)], { type: metaMime });
-        if (desktop.liveFinalize) {
-          const fin = await desktop
-            .liveFinalize({
-              draftId: draft.draftId,
-              title: `${metaTitle} (Recovered)`,
-              workerTag: metaWorker,
-              folder: metaFolder,
-              mimeType: metaMime,
-              startedAt: draft.startedAt,
-              durationSec: metaDuration,
-              bookmarks: metaBookmarks,
-              finalBytes: readRes.bytes,
-            })
-            .catch(() => null);
-          savedFilePath = fin?.savedFilePath;
+        sizeBytes = readRes.sizeBytes || readRes.bytes?.length || sizeBytes;
+        const wavPatch =
+          metaMime.includes('wav') && sizeBytes > 44
+            ? { dataByteLength: sizeBytes - 44, sampleRate: 48000, channels: 1 }
+            : undefined;
+        const fin = await desktop
+          .liveFinalize({
+            draftId: draft.draftId,
+            title: `${metaTitle} (Recovered)`,
+            workerTag: metaWorker,
+            folder: metaFolder,
+            mimeType: metaMime,
+            startedAt: draft.startedAt,
+            durationSec: metaDuration,
+            bookmarks: metaBookmarks,
+            finalBytes: readRes.bytes,
+            patchWavHeader: wavPatch,
+          })
+          .catch(() => null);
+        savedFilePath = fin?.savedFilePath;
+        if (readRes.bytes) {
+          blob = new Blob([Uint8Array.from(readRes.bytes)], { type: metaMime });
         }
       }
     } else if (isCapacitorNative()) {
       const nativeFiles = getNtkNativeFilesPlugin();
-      if (nativeFiles?.readLiveDraft) {
+      if (nativeFiles?.readLiveDraft && nativeFiles?.finalizeLiveDraft) {
         const readRes = await nativeFiles.readLiveDraft({ draftId: draft.draftId });
-        if (readRes?.ok && readRes.base64Data) {
-          const bytes = base64ToUint8Array(readRes.base64Data);
+        if (readRes?.ok) {
           if (readRes.metaJson) {
             try {
               const parsed = JSON.parse(readRes.metaJson) as Partial<DiskRecoverySummary>;
@@ -511,28 +555,30 @@ export async function restoreRecoverableDraft(draft: CrashDraft): Promise<Record
               metaDuration = Math.max(1, parsed.durationSec || metaDuration);
               if (Array.isArray(parsed.bookmarks)) metaBookmarks = parsed.bookmarks;
             } catch {
-              // Ignore metadata parse failure
+              // Ignore
             }
           }
-          blob = new Blob([Uint8Array.from(bytes)], { type: metaMime });
-          if (nativeFiles.finalizeLiveDraft) {
-            const fin = await nativeFiles
-              .finalizeLiveDraft({
-                draftId: draft.draftId,
-                title: `${metaTitle} (Recovered)`,
-                mimeType: metaMime,
-                base64Final: readRes.base64Data,
-              })
-              .catch(() => null);
-            savedFilePath = fin?.savedFilePath;
+          sizeBytes = readRes.sizeBytes || sizeBytes;
+          const bytes = readRes.base64Data ? base64ToUint8Array(readRes.base64Data) : null;
+          if (bytes) {
+            blob = new Blob([Uint8Array.from(bytes)], { type: metaMime });
           }
+          const fin = await nativeFiles
+            .finalizeLiveDraft({
+              draftId: draft.draftId,
+              title: `${metaTitle} (Recovered)`,
+              mimeType: metaMime,
+              base64Final: readRes.base64Data || undefined,
+            })
+            .catch(() => null);
+          savedFilePath = fin?.savedFilePath;
         }
       }
     }
   }
 
   if (!blob) {
-    blob = new Blob(draft.chunks, { type: metaMime });
+    blob = draft.chunks.length > 0 ? new Blob(draft.chunks, { type: metaMime }) : new Blob([], { type: metaMime });
   }
 
   const recovered: RecordingItem = {
@@ -543,9 +589,9 @@ export async function restoreRecoverableDraft(draft: CrashDraft): Promise<Record
     createdAt: draft.startedAt || Date.now(),
     durationSec: metaDuration,
     mimeType: metaMime,
-    sizeBytes: blob.size,
+    sizeBytes: sizeBytes || blob.size,
     audioBlob: blob,
-    rawAudioBlob: blob,
+    rawAudioBlob: blob.size > 0 ? blob : undefined,
     trimStartSec: 0,
     trimEndSec: metaDuration,
     bookmarks: metaBookmarks,
@@ -553,6 +599,7 @@ export async function restoreRecoverableDraft(draft: CrashDraft): Promise<Record
     transcriptSegments: [],
     aiResults: [],
     localFilePath: savedFilePath,
+    storageMode: savedFilePath && blob.size === 0 ? 'disk' : 'indexeddb',
     deletedAt: null,
   };
 
